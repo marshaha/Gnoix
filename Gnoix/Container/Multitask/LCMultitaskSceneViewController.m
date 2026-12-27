@@ -68,6 +68,7 @@
 
 @interface GnoixMultitaskJITBridge : NSObject
 + (void)enableJITForPID:(pid_t)pid completion:(void (^)(BOOL success, NSString * _Nullable errorMessage))completion;
++ (void)stopTXMDebuggerForPID:(pid_t)pid;
 @end
 
 @interface GnoixPrivateFBProcessManager : NSObject
@@ -205,6 +206,7 @@
 @interface LCMultitaskSceneViewController ()
 
 - (void)handleGuestDarwinSystemControlNotification;
+- (void)handleGuestOrientationRequestFileIfNeeded;
 - (UIInterfaceOrientation)currentHostInterfaceOrientation;
 - (CGRect)logicalSceneFrameForOrientation:(UIInterfaceOrientation)orientation;
 
@@ -250,6 +252,8 @@
 @property (nonatomic, assign) NSTimeInterval launchStartTime;
 @property (nonatomic, assign, readwrite) BOOL isLandscapeOnlyApp;
 @property (nonatomic, assign) NSTimeInterval lastHandledOpenURLTimestamp;
+@property (nonatomic, assign) NSTimeInterval lastHandledGuestOrientationTimestamp;
+@property (nonatomic, copy, nullable) NSString *pendingOpenURLString;
 @property (nonatomic, assign, readwrite) UIInterfaceOrientation guestPreferredOrientation;
 @property (nonatomic, assign, readwrite) BOOL isPeerOrientationLocked;
 @property (nonatomic, assign, readwrite) UIInterfaceOrientationMask guestSupportedInterfaceOrientations;
@@ -833,6 +837,115 @@ static BOOL LCMKeyboardArbiterUsesDeferringGraph(void) {
     return bundleID.length > 0 ? bundleID : nil;
 }
 
++ (nullable NSData *)createWorkerSecurityScopedBookmarkForURL:(NSURL *)url {
+    if (!url) return nil;
+    NSError *err = nil;
+    NSData *data = [url bookmarkDataWithOptions:(NSURLBookmarkCreationOptions)0x800
+                 includingResourceValuesForKeys:nil
+                                  relativeToURL:nil
+                                          error:&err];
+    if (!data) {
+        NSLog(@"[HeadlessWorker] ⚠️ 创建 0x800 安全作用域书签失败 (%@): %@", url.path, err.localizedDescription ?: @"unknown");
+        err = nil;
+        data = [url bookmarkDataWithOptions:NSURLBookmarkCreationMinimalBookmark
+             includingResourceValuesForKeys:nil
+                              relativeToURL:nil
+                                      error:&err];
+        if (!data) {
+            NSLog(@"[HeadlessWorker] ⚠️ 创建 minimal 书签失败 (%@): %@", url.path, err.localizedDescription ?: @"unknown");
+        }
+    }
+    return data;
+}
+
++ (int)spawnHeadlessWorkerExtensionWithUserInfo:(NSDictionary *)userInfo
+                                  onTermination:(void (^_Nullable)(int pid))onTermination
+                                   outExtension:(id _Nullable * _Nullable)outExtension
+                                   outRequestID:(NSUUID * _Nullable * _Nullable)outRequestID {
+    [[self class] installRBSTargetHookIfNeeded];
+
+    NSString *liveProcessID = [self liveProcessBundleIdentifier];
+    if (liveProcessID.length == 0) return 0;
+
+    Class extCls = NSClassFromString(@"NSExtension");
+    if (!extCls) return 0;
+
+    NSError *err = nil;
+    GnoixPrivateNSExtension *ext = [extCls extensionWithIdentifier:liveProcessID error:&err];
+    if (!ext) {
+        NSLog(@"[HeadlessWorker] 创建 NSExtension 失败: %@", err.localizedDescription ?: @"unknown");
+        return 0;
+    }
+    ext.preferredLanguages = @[];
+
+    __block int resolvedPID = 0;
+    __block BOOL didNotifyTermination = NO;
+    __weak GnoixPrivateNSExtension *weakExt = ext;
+    ext.requestCancellationBlock = ^(NSUUID *uuid, NSError * _Nullable error) {
+        (void)uuid;
+        (void)weakExt;
+        NSLog(@"[HeadlessWorker] Worker 扩展取消 (pid=%d, err=%@)", resolvedPID, error.localizedDescription ?: @"none");
+        if (!didNotifyTermination && onTermination) {
+            didNotifyTermination = YES;
+            onTermination(resolvedPID);
+        }
+    };
+    ext.requestInterruptionBlock = ^(NSUUID *uuid) {
+        (void)uuid;
+        (void)weakExt;
+        NSLog(@"[HeadlessWorker] Worker 扩展中断 (pid=%d)", resolvedPID);
+        if (!didNotifyTermination && onTermination) {
+            didNotifyTermination = YES;
+            onTermination(resolvedPID);
+        }
+    };
+
+    NSExtensionItem *item = [[NSExtensionItem alloc] init];
+    item.userInfo = [userInfo copy];
+
+    dispatch_semaphore_t sema = dispatch_semaphore_create(0);
+    __block NSUUID *reqID = nil;
+    void (^beginBlock)(void) = ^{
+        [ext beginExtensionRequestWithInputItems:@[item]
+                                      completion:^(NSUUID * _Nullable requestIdentifier) {
+            reqID = requestIdentifier;
+            if (requestIdentifier) {
+                resolvedPID = [ext pidForRequestIdentifier:requestIdentifier];
+                NSLog(@"[HeadlessWorker] beginExtensionRequest 完成: reqID=%@, pid=%d", requestIdentifier.UUIDString, resolvedPID);
+            } else {
+                NSLog(@"[HeadlessWorker] ⚠️ beginExtensionRequest 返回空 requestIdentifier");
+            }
+            dispatch_semaphore_signal(sema);
+        }];
+    };
+
+    if ([NSThread isMainThread]) {
+        beginBlock();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), beginBlock);
+    }
+
+    long waitRes = dispatch_semaphore_wait(sema, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)));
+    if (waitRes != 0 || !reqID || resolvedPID <= 0) {
+        NSLog(@"[HeadlessWorker] 启动 Worker 扩展超时或无有效 PID (waitRes=%ld, pid=%d)", waitRes, resolvedPID);
+        if ([ext respondsToSelector:@selector(_kill:)]) {
+            [ext _kill:SIGKILL];
+        }
+        return 0;
+    }
+
+    if (outExtension) *outExtension = ext;
+    if (outRequestID) *outRequestID = reqID;
+    return resolvedPID;
+}
+
++ (void)killHeadlessWorkerExtension:(id)extension {
+    if (!extension) return;
+    if ([extension respondsToSelector:@selector(_kill:)]) {
+        [(GnoixPrivateNSExtension *)extension _kill:SIGKILL];
+    }
+}
+
 + (NSDictionary<NSString *, id> *)liveProcessDiagnostics {
     static NSDictionary<NSString *, id> *sCachedDiag = nil;
     static dispatch_once_t onceToken;
@@ -1109,9 +1222,12 @@ static BOOL LCMKeyboardArbiterUsesDeferringGraph(void) {
     [ext setRequestCancellationBlock:^(NSUUID *uuid, NSError * _Nullable error) {
         (void)uuid;
         if (weakSelf.isUserClosing) return;
-        NSLog(@"[Multitask] ⚠️ Gnoix Process 请求被取消: %@", error.localizedDescription ?: @"unknown");
+        // #27：只有尚未完成场景初始化的极早期取消才算「启动失败」；
+        // 已在后台正常运行的子进程被系统回收交给 appSceneVCAppDidExit 处理，避免误弹「启动阶段即被系统回收」。
+        BOOL startupFailure = !weakSelf.isSceneReady;
+        NSLog(@"[Multitask] %@ Gnoix Process 请求被取消: %@", startupFailure ? @"⚠️" : @"ℹ️", error.localizedDescription ?: @"unknown");
         [weakSelf appTerminationCleanUp];
-        if (error && [weakSelf.delegate respondsToSelector:@selector(appSceneVC:didInitializeWithError:)]) {
+        if (startupFailure && error && [weakSelf.delegate respondsToSelector:@selector(appSceneVC:didInitializeWithError:)]) {
             [weakSelf.delegate appSceneVC:weakSelf didInitializeWithError:error];
         }
     }];
@@ -1122,8 +1238,11 @@ static BOOL LCMKeyboardArbiterUsesDeferringGraph(void) {
             [weakSelf appTerminationCleanUp];
             return;
         }
-        NSLog(@"[Multitask] ⚠️ Gnoix Process 子进程中断退出 (Interruption)");
+        BOOL startupFailure = !weakSelf.isSceneReady;
+        NSLog(@"[Multitask] %@ Gnoix Process 子进程中断退出 (Interruption, startup=%@)",
+              startupFailure ? @"⚠️" : @"ℹ️", startupFailure ? @"YES" : @"NO");
         [weakSelf appTerminationCleanUp];
+        if (!startupFailure) return;
         NSError *interruptErr = [NSError errorWithDomain:@"GnoixMultitaskError"
                                                      code:1008
                                                  userInfo:@{NSLocalizedDescriptionKey: @"多任务子进程启动阶段即被系统回收 (崩溃或被强制终止)"}];
@@ -1153,44 +1272,20 @@ static BOOL LCMKeyboardArbiterUsesDeferringGraph(void) {
     if ([self multitaskControlSysCtrlFilePath].length > 0) {
         [fm removeItemAtPath:[self multitaskControlSysCtrlFilePath] error:nil];
     }
+    if ([self multitaskControlOrientationFilePath].length > 0) {
+        [fm removeItemAtPath:[self multitaskControlOrientationFilePath] error:nil];
+    }
     // 清理上一次的崩溃黑匣子，确保本次若失败时读到的是最新堆栈而不是历史残留
     NSString *staleCrashLogPath = [docsPath stringByAppendingPathComponent:@"GnoixLiveProcessCrash.txt"];
     [fm removeItemAtPath:staleCrashLogPath error:nil];
     [self writeCooperativePauseState:self.isSuspendedToBackground];
 
     // 预先确保 LCAppInfo.plist 已启用文档与收件箱兼容标志，并迁移旧版误默认开启的 hideLiveContainer=YES
-    // （官方 LCBootstrap 在 hideLiveContainer=YES 时于 LiveProcess 内拼出 PlugIns/LiveProcess.appex/Frameworks/TweakLoader.dylib
-    //   不存在导致 TweakLoader 未加载，无 SceneDelegate 的老应用如 AniCh 因此黑屏！）
+    // （统一经 GnoixContainerService -> 官方 LCAppInfo 模型读写，不再在此直接落盘 plist）
     NSString *lcAppInfoPath = [appURL.path stringByAppendingPathComponent:@"LCAppInfo.plist"];
+    extern BOOL GnoixNormalizeLegacyMultiTaskLCAppInfo(const char *folderName);
+    GnoixNormalizeLegacyMultiTaskLCAppInfo(appURL.lastPathComponent.UTF8String);
     NSMutableDictionary *lcAppInfo = [([NSDictionary dictionaryWithContentsOfFile:lcAppInfoPath] ?: @{}) mutableCopy];
-    BOOL lcAppInfoDirty = NO;
-    if (![lcAppInfo[@"fixFilePicker"] boolValue] ||
-        ![lcAppInfo[@"fixFilePickerNew"] boolValue] ||
-        ![lcAppInfo[@"doSymlinkInbox"] boolValue]) {
-        lcAppInfo[@"fixFilePicker"] = @YES;
-        lcAppInfo[@"fixFilePickerNew"] = @YES;
-        lcAppInfo[@"doSymlinkInbox"] = @YES;
-        lcAppInfoDirty = YES;
-    }
-    if ([lcAppInfo[@"hideLiveContainer"] boolValue] && ![lcAppInfo[@"GnoixUserExplicitHideLC"] boolValue]) {
-        lcAppInfo[@"hideLiveContainer"] = @NO;
-        lcAppInfoDirty = YES;
-    }
-    // 关键修复：旧版已安装应用的 LCAppInfo.plist 可能残留 dontInjectTweakLoader=NO，
-    // 导致官方 LCBootstrap 误以为二进制已静态注入 TweakLoader 而跳过 dlopen("TweakLoader.dylib")，
-    // 缺失 UIKit+GuestHooks.m 中的 hook_setDelegate: 与 _wantsApplicationBehaviorAsExtension，
-    // 进而导致无 SceneManifest 的老应用（如 AniCh）在 LiveProcess 多任务下纯黑屏无日志！
-    if (![lcAppInfo[@"dontInjectTweakLoader"] boolValue]) {
-        lcAppInfo[@"dontInjectTweakLoader"] = @YES;
-        lcAppInfoDirty = YES;
-    }
-    if (lcAppInfo[@"dontLoadTweakLoader"] == nil) {
-        lcAppInfo[@"dontLoadTweakLoader"] = lcAppInfo[@"GnoixUserSafeMode"] ?: @NO;
-        lcAppInfoDirty = YES;
-    }
-    if (lcAppInfoDirty) {
-        [lcAppInfo writeToFile:lcAppInfoPath atomically:YES];
-    }
 
     // 对齐官方 LiveContainer：始终为客态应用包、数据容器、Tweaks 目录分别签发独立安全作用域书签
     // （避免仅签发顶层 Documents 时在 iOS 26/27 触发 sandbox_extension_issue_file EPERM 导致客态无读写权限而黑屏卡死）
@@ -1255,24 +1350,29 @@ static BOOL LCMKeyboardArbiterUsesDeferringGraph(void) {
     userInfo[@"GnoixSharedTweaks"] = lcAppInfo[@"GnoixSharedTweaks"] ?: @[];
     userInfo[@"dontInjectTweakLoader"] = lcAppInfo[@"dontInjectTweakLoader"] ?: @NO;
     userInfo[@"dontLoadTweakLoader"] = lcAppInfo[@"dontLoadTweakLoader"] ?: @NO;
+    userInfo[@"GnoixUserSafeMode"] = lcAppInfo[@"GnoixUserSafeMode"] ?: @NO;
     userInfo[@"hideLiveContainer"] = lcAppInfo[@"hideLiveContainer"] ?: @NO;
 
-    // 1. 深度校准免 JIT 证书密码与证书数据（双通道保障：UserDefaults + 沙盒文件）
-    NSString *certPassword = [defaults stringForKey:@"LCCertificatePassword"];
-    if (!certPassword || certPassword.length == 0) {
-        NSString *passPath = [docsPath stringByAppendingPathComponent:@"pass.txt"];
-        certPassword = [[NSString stringWithContentsOfFile:passPath encoding:NSUTF8StringEncoding error:nil] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    // 1:1 对齐 LC AppSceneViewController：消费宿主写入的 launchAppUrlScheme，让 LiveProcess main.m 写入 lcUserDefaults，
+    // LCBootstrap 设置 lcLaunchURL，GuestHooks 在客态 scene 首次 connect 时下发 URL（含文件 bookmark 解析），
+    // 避免宿主提前 forward 导致场景未就绪丢 URL。
+    NSString *launchAppUrlScheme = [[NSUserDefaults standardUserDefaults] stringForKey:@"launchAppUrlScheme"];
+    if (launchAppUrlScheme.length > 0) {
+        [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"launchAppUrlScheme"];
+        [[NSUserDefaults standardUserDefaults] synchronize];
+        userInfo[@"launchAppUrlScheme"] = launchAppUrlScheme;
+        self.pendingOpenURLString = nil;
+        NSLog(@"[Multitask] 📎 已通过 appInfo 传递 launchAppUrlScheme 给 LiveProcess: %@", launchAppUrlScheme);
     }
-    userInfo[@"LCCertificatePassword"] = (certPassword && certPassword.length > 0) ? certPassword : @"password";
+
+    // 1. 第 3 批 hotd0g：证书密码/数据仅从 UD 短保留轨读取，不再读取或写入 Documents/pass.txt、cert.p12 明文文件，也不合成硬编码 "password"
+    NSString *certPassword = [defaults stringForKey:@"LCCertificatePassword"] ?: @"";
+    userInfo[@"LCCertificatePassword"] = certPassword;
     userInfo[@"LCIgnoreJITOnLaunch"] = needsJIT ? @NO : @YES;
     if (needsJIT) {
         userInfo[@"GnoixWaitForJIT"] = @YES;
     }
     NSData *certData = [defaults dataForKey:@"LCCertificateData"];
-    if (!certData || certData.length < 500) {
-        NSString *certPath = [docsPath stringByAppendingPathComponent:@"cert.p12"];
-        certData = [NSData dataWithContentsOfFile:certPath];
-    }
     if (certData && certData.length >= 500) {
         userInfo[@"LCCertificateData"] = certData;
     }
@@ -1283,7 +1383,7 @@ static BOOL LCMKeyboardArbiterUsesDeferringGraph(void) {
     }
 
     // 2. 将客态辅助凭据拷贝移至后台低优先级队列，不阻塞多任务子进程冷启动主线程
-    NSString *effectivePass = userInfo[@"LCCertificatePassword"] ?: @"password";
+    NSString *effectivePass = userInfo[@"LCCertificatePassword"] ?: @"";
     NSData *bgCertData = certData;
     NSString *bgDocsPath = docsPath;
     NSURL *bgDataURL = dataURL;
@@ -1294,15 +1394,14 @@ static BOOL LCMKeyboardArbiterUsesDeferringGraph(void) {
         if (![bgFM fileExistsAtPath:guestDocsURL.path]) {
             [bgFM createDirectoryAtURL:guestDocsURL withIntermediateDirectories:YES attributes:nil error:nil];
         }
-        if (bgCertData && bgCertData.length >= 500) {
-            NSURL *guestCertURL = [guestDocsURL URLByAppendingPathComponent:@"cert.p12"];
-            if (![bgFM fileExistsAtPath:guestCertURL.path]) {
-                [bgCertData writeToURL:guestCertURL atomically:YES];
-            }
+        // 第 3 批 hotd0g：停止向客态 Documents 写入 cert.p12 / pass.txt 明文文件，并清理存量残留
+        NSURL *guestCertURL = [guestDocsURL URLByAppendingPathComponent:@"cert.p12"];
+        if ([bgFM fileExistsAtPath:guestCertURL.path]) {
+            [bgFM removeItemAtURL:guestCertURL error:nil];
         }
         NSURL *guestPassURL = [guestDocsURL URLByAppendingPathComponent:@"pass.txt"];
-        if (![bgFM fileExistsAtPath:guestPassURL.path]) {
-            [effectivePass writeToURL:guestPassURL atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        if ([bgFM fileExistsAtPath:guestPassURL.path]) {
+            [bgFM removeItemAtURL:guestPassURL error:nil];
         }
         NSURL *guestProvURL = [guestDocsURL URLByAppendingPathComponent:@"embedded.mobileprovision"];
         NSURL *guestAppProvURL = [bgAppURL URLByAppendingPathComponent:@"embedded.mobileprovision"];
@@ -1363,11 +1462,20 @@ static BOOL LCMKeyboardArbiterUsesDeferringGraph(void) {
             if (jitBridge && [jitBridge respondsToSelector:@selector(enableJITForPID:completion:)]) {
                 pid_t targetPID = strongSelf.pid;
                 [jitBridge enableJITForPID:targetPID completion:^(BOOL success, NSString * _Nullable errorMessage) {
+                    __strong typeof(weakSelf) callbackSelf = weakSelf;
                     if (success) {
-                        NSLog(@"[Multitask] ⚡️ 已为多任务子进程 (PID: %d) 挂载端内 JIT/TXM 调试通道", targetPID);
+                        if (!callbackSelf || callbackSelf.isAppTerminationCleanUpCalled || callbackSelf.isUserClosing) {
+                            NSLog(@"[Multitask] 🧹 子进程 (PID: %d) 已退出，立即收回刚挂载的 JIT/TXM 调试会话", targetPID);
+                            if ([jitBridge respondsToSelector:@selector(stopTXMDebuggerForPID:)]) {
+                                [jitBridge stopTXMDebuggerForPID:targetPID];
+                            }
+                        } else {
+                            NSLog(@"[Multitask] ⚡️ 已为多任务子进程 (PID: %d) 挂载端内 JIT/TXM 调试通道", targetPID);
+                        }
                     } else {
                         NSLog(@"[Multitask] ⚠️ 多任务子进程 (PID: %d) 端内 JIT 挂载失败: %@", targetPID, errorMessage ?: @"unknown");
-                        [@"1" writeToURL:jitAbortURL atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                        NSString *abortContent = (errorMessage.length > 0) ? errorMessage : @"1";
+                        [abortContent writeToURL:jitAbortURL atomically:YES encoding:NSUTF8StringEncoding error:nil];
                     }
                 }];
             } else {
@@ -1764,6 +1872,7 @@ static BOOL LCMKeyboardArbiterUsesDeferringGraph(void) {
     if ([self.delegate respondsToSelector:@selector(appSceneVC:didInitializeWithError:)]) {
         [self.delegate appSceneVC:self didInitializeWithError:nil];
     }
+    [self flushPendingOpenURLIfNeeded];
 }
 
 - (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
@@ -2623,6 +2732,12 @@ static BOOL LCMKeyboardArbiterUsesDeferringGraph(void) {
     return [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.sysctrl", [self multitaskControlKey]]];
 }
 
+- (NSString *)multitaskControlOrientationFilePath {
+    if (self.lcHomePath.length == 0) return nil;
+    NSString *dir = [[self.lcHomePath stringByAppendingPathComponent:@"Documents"] stringByAppendingPathComponent:@"MultitaskControl"];
+    return [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.orientation", [self multitaskControlKey]]];
+}
+
 - (void)lockOrientationForPeerSession {
     [self forceLockOrientationForPeerSession];
 }
@@ -2679,6 +2794,8 @@ static BOOL LCMKeyboardArbiterUsesDeferringGraph(void) {
 
 - (void)handleGuestDarwinSystemControlNotification {
     if (!self.isAppRunning || self.isAppTerminationCleanUpCalled) return;
+    // 方向请求使用独立文件，可能不存在 sysctrl 文件，必须优先消费。
+    [self handleGuestOrientationRequestFileIfNeeded];
     NSString *path = [self multitaskControlSysCtrlFilePath];
     if (path.length == 0) return;
     NSDictionary *payload = [NSDictionary dictionaryWithContentsOfFile:path];
@@ -2724,6 +2841,44 @@ static BOOL LCMKeyboardArbiterUsesDeferringGraph(void) {
             }
         }
     }
+
+}
+
+- (void)handleGuestOrientationRequestFileIfNeeded {
+    if (!self.isAppRunning || self.isAppTerminationCleanUpCalled) return;
+    NSString *path = [self multitaskControlOrientationFilePath];
+    if (path.length == 0) return;
+    NSDictionary *payload = [NSDictionary dictionaryWithContentsOfFile:path];
+    if (![payload isKindOfClass:[NSDictionary class]]) return;
+    // 请求文件即消费即删，避免同一条请求在后续通知/回前台时重复触发。
+    [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+
+    NSNumber *orientationNum = payload[@"orientation"];
+    NSNumber *timestampNum = payload[@"timestamp"];
+    if (![orientationNum isKindOfClass:[NSNumber class]] ||
+        ![timestampNum isKindOfClass:[NSNumber class]]) return;
+    double ts = [timestampNum doubleValue];
+    if (ts <= self.lastHandledGuestOrientationTimestamp + 0.0001) return;
+    self.lastHandledGuestOrientationTimestamp = ts;
+
+    UIInterfaceOrientation orientation = (UIInterfaceOrientation)[orientationNum integerValue];
+    if (orientation != UIInterfaceOrientationPortrait &&
+        orientation != UIInterfaceOrientationPortraitUpsideDown &&
+        orientation != UIInterfaceOrientationLandscapeLeft &&
+        orientation != UIInterfaceOrientationLandscapeRight) return;
+
+    if ([UIApplication sharedApplication].applicationState != UIApplicationStateActive) {
+        NSLog(@"[Multitask] ⏭️ 宿主非活跃，丢弃客态转屏请求: app=%@ orientation=%ld",
+              self.bundleId, (long)orientation);
+        return;
+    }
+
+    NSString *source = [payload[@"source"] isKindOfClass:[NSString class]] ? payload[@"source"] : @"guest";
+    NSLog(@"[Multitask] 🧭 收到客态转屏请求: app=%@ orientation=%ld source=%@",
+          self.bundleId, (long)orientation, source);
+    if ([self.delegate respondsToSelector:@selector(appSceneVC:didRequestInterfaceOrientation:)]) {
+        [self.delegate appSceneVC:self didRequestInterfaceOrientation:orientation];
+    }
 }
 
 - (void)writeCooperativeControlStateCode:(NSString *)code {
@@ -2752,6 +2907,10 @@ static BOOL LCMKeyboardArbiterUsesDeferringGraph(void) {
     NSString *sysCtrlPath = [self multitaskControlSysCtrlFilePath];
     if (sysCtrlPath.length > 0) {
         [[NSFileManager defaultManager] removeItemAtPath:sysCtrlPath error:nil];
+    }
+    NSString *orientationPath = [self multitaskControlOrientationFilePath];
+    if (orientationPath.length > 0) {
+        [[NSFileManager defaultManager] removeItemAtPath:orientationPath error:nil];
     }
 }
 
@@ -2804,9 +2963,20 @@ static BOOL LCMKeyboardArbiterUsesDeferringGraph(void) {
 }
 
 - (void)openURLScheme:(NSString *)urlString {
+    if (urlString.length == 0) return;
+    if (!self.isSceneReady || !self.presenter.scene) {
+        self.pendingOpenURLString = [urlString copy];
+        NSLog(@"[Multitask] ⏳ 场景尚未就绪，已缓存待投递 URL: %@", urlString);
+        return;
+    }
+    [self openURLSchemeNow:urlString];
+}
+
+- (void)openURLSchemeNow:(NSString *)urlString {
     if (urlString.length == 0 || !self.presenter.scene) return;
     NSURL *url = [NSURL URLWithString:urlString];
     if (!url) return;
+    NSLog(@"[Multitask] 🔗 向客态场景投递 URL: %@", urlString);
 
     Class ctxCls = NSClassFromString(@"UIApplicationSceneTransitionContext");
     Class actionCls = NSClassFromString(@"UIOpenURLAction");
@@ -2834,6 +3004,24 @@ static BOOL LCMKeyboardArbiterUsesDeferringGraph(void) {
     if (current && [scene respondsToSelector:@selector(updateSettings:withTransitionContext:completion:)]) {
         [scene updateSettings:current withTransitionContext:ctx completion:nil];
     }
+}
+
+- (void)flushPendingOpenURLIfNeeded {
+    if (self.pendingOpenURLString.length == 0 || !self.isSceneReady || !self.presenter.scene) return;
+    NSString *urlString = [self.pendingOpenURLString copy];
+    self.pendingOpenURLString = nil;
+    __weak typeof(self) weakSelf = self;
+    // 给 LiveProcess 子进程刚完成场景初始化后的 guest UIApplication 一点启动时间，避免首批 UIScene action 被吞
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf.isAppRunning || strongSelf.isAppTerminationCleanUpCalled) return;
+        if (!strongSelf.isSceneReady || !strongSelf.presenter.scene) {
+            strongSelf.pendingOpenURLString = urlString;
+            return;
+        }
+        NSLog(@"[Multitask] 📨 场景就绪补投递缓存 URL: %@", urlString);
+        [strongSelf openURLSchemeNow:urlString];
+    });
 }
 
 - (void)terminate {
@@ -2963,7 +3151,8 @@ static BOOL LCMKeyboardArbiterUsesDeferringGraph(void) {
         if (crashTrace.length > 0) {
             NSLog(@"[Multitask] ⚠️ 子进程在 %.2fs 秒退，黑匣子堆栈开始:", lifespan);
             for (NSString *line in [crashTrace componentsSeparatedByString:@"\n"]) {
-                if (line.length > 0) NSLog(@"[LP-Crash] %@", line);
+                // 使用 Multitask 标签，确保 SystemLogManager 的控制台过滤会保留完整堆栈并进入导出日志
+                if (line.length > 0) NSLog(@"[Multitask] [LP-Crash] %@", line);
             }
         } else {
             NSLog(@"[Multitask] ⚠️ Gnoix Process 子进程在拉起后仅 %.2f 秒内秒退，且未生成崩溃黑匣子", lifespan);

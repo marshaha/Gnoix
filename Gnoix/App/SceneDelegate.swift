@@ -857,6 +857,10 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         GnoixWriteContainerBootLog("Scene installHostInterface: 宿主窗口已显示")
         // 宿主 UI 就绪后立即准备侧边栏插件，避免首个多任务会话才加载时与场景握手抢时序
         GnoixSwitcherPluginManager.shared.loadHostSwitcherPluginIfNeeded()
+        // 首帧上屏后再在后台线程加载延迟插件（如影核），兼顾 ~180ms 冷启动与切影幕零卡顿
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            ModulePluginLoader.shared.preloadDeferredPluginsInBackground()
+        }
         
         // 关键性能优化：将桌面快捷菜单更新和重量级沙盒扫描移至异步后台执行，绝不阻塞主线程首帧渲染！
         if !Self.hasScheduledQuickActionsUpdate {
@@ -894,6 +898,13 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
             print("[GnoixContainer] 收到 livecontainer-relaunch 唤醒信号")
             return
         }
+        // 分享扩展「用 Gnoix 打开」及小组件深链必须由宿主处理，不能转发给正在运行的客态应用
+        if url.scheme?.lowercased() == "gnoix",
+           let host = url.host?.lowercased(),
+           host == "open-in-gnoix" || host == "widget" {
+            AutoSignManager.shared.handleURLScheme(url: url)
+            return
+        }
         // 桌面快捷方式 / WebClip 的宿主级启动指令必须由 Gnoix 处理。
         // 若当前有沙盒应用在运行，原逻辑会把所有 URL 先转交给客态，
         // 导致「从桌面切到另一个沙盒应用」毫无反应。
@@ -925,17 +936,16 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     @MainActor
     private func handleExternalPluginFile(url: URL) {
         let fm = FileManager.default
-        let accessed = url.startAccessingSecurityScopedResource()
-        let stagedURL = fm.temporaryDirectory.appendingPathComponent("Incoming-\(UUID().uuidString)-\(url.lastPathComponent)")
+        let stageSubdir = "IncomingPlugin-\(UUID().uuidString)"
+        let stageDir = fm.temporaryDirectory.appendingPathComponent(stageSubdir, isDirectory: true)
+        let stagedURL: URL
         do {
-            try? fm.removeItem(at: stagedURL)
-            try fm.copyItem(at: url, to: stagedURL)
+            stagedURL = try DocumentPickerHelper.stageFileToSandboxSafely(from: url, subdirectory: stageSubdir)
         } catch {
-            if accessed { url.stopAccessingSecurityScopedResource() }
+            try? fm.removeItem(at: stageDir)
             presentPluginAlert(title: "无法读取插件文件", message: error.localizedDescription)
             return
         }
-        if accessed { url.stopAccessingSecurityScopedResource() }
 
         let filename = url.lastPathComponent
         let alert = UIAlertController(
@@ -944,15 +954,23 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
             preferredStyle: .alert
         )
         alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in
-            try? fm.removeItem(at: stagedURL)
+            try? fm.removeItem(at: stageDir)
         })
         alert.addAction(UIAlertAction(title: "安装", style: .default) { [weak self] _ in
-            defer { try? fm.removeItem(at: stagedURL) }
+            defer { try? fm.removeItem(at: stageDir) }
             do {
                 let manifest = try ModulePluginLoader.shared.installPlugin(from: stagedURL)
+                var msg = ModulePluginLoader.shared.requiresBundleEmbedToLoadPlugins
+                    ? "已暂存 Gnoix 插件「\(manifest.name)」(v\(manifest.version))。\n由于当前为分发证书（无 get-task-allow），请前往「设置 → Gnoix 插件」，点击顶部的「内嵌插件并重签安装」将插件写入安装包并覆盖安装后加载。"
+                    : "已安装 Gnoix 插件「\(manifest.name)」(v\(manifest.version))。\n请彻底关闭并重新打开 Gnoix 以加载该插件。"
+                if let notice = ModulePluginLoader.shared.lastInstallResignNotice,
+                   !notice.isEmpty,
+                   !ModulePluginLoader.shared.requiresBundleEmbedToLoadPlugins {
+                    msg += "\n\n" + notice
+                }
                 self?.presentPluginAlert(
                     title: "插件导入成功",
-                    message: "已安装 Gnoix 插件「\(manifest.name)」(v\(manifest.version))。\n请彻底关闭并重新打开 Gnoix 以加载该插件。"
+                    message: msg
                 )
             } catch {
                 self?.presentPluginAlert(title: "插件导入失败", message: error.localizedDescription)

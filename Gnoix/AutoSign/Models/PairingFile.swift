@@ -1,12 +1,37 @@
 import Foundation
 import GnoixPluginKit
 import Security
+import Darwin
 
-/// iOS 11.2+ Security.framework 私有符号；Swift SDK 不导出，按 C 符号名直接绑定。
-@_silgen_name("SecIdentityCreate")
-private func GnoixSecIdentityCreate(_ allocator: CFAllocator?,
-                                    _ certificate: SecCertificate,
-                                    _ privateKey: SecKey) -> SecIdentity?
+/// `SecIdentityCreate` 虽然自 iOS 11.2 起就存在于 Security.framework，
+/// 但直到 iOS 26 SDK 才在 iPhoneOS 的公开头文件里声明。
+/// CI 使用 Xcode 16.4 / iOS 18.5 SDK，直接调用会报 "cannot find in scope"。
+/// 这里改为运行时 dlsym 获取符号：旧 SDK 能编译，新老系统都能正常调用。
+private typealias SecIdentityCreateFunction =
+    @convention(c) (CFAllocator?, SecCertificate, SecKey) -> Unmanaged<SecIdentity>?
+
+private let gnoixSecIdentityCreateFunction: SecIdentityCreateFunction? = {
+    guard let handle = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY),
+          let symbol = dlsym(handle, "SecIdentityCreate") else {
+        return nil
+    }
+    return unsafeBitCast(symbol, to: SecIdentityCreateFunction.self)
+}()
+
+/// 配对凭证的非秘密索引（第 2 批 hotd0g 防御：UD 只保留 UDID/名称/时间等非秘密字段）
+public struct PairingFileIndex: Codable, Equatable {
+    public var udid: String
+    public var importedDate: Date
+    public var deviceCertSummary: String?
+    public var isRemotePairing: Bool
+
+    public init(pairing: PairingFile) {
+        self.udid = pairing.udid
+        self.importedDate = pairing.importedDate
+        self.deviceCertSummary = pairing.deviceCertSummary
+        self.isRemotePairing = pairing.isRemotePairing
+    }
+}
 
 /// 设备配对文件模型 (.mobiledevicepairing / .plist)
 public struct PairingFile: Codable, Equatable {
@@ -124,25 +149,8 @@ public struct PairingFile: Codable, Equatable {
         var privKey = try container.decodeIfPresent(Data.self, forKey: .ed25519PrivateKeyData)
         let isRemote = try container.decodeIfPresent(Bool.self, forKey: .isRemotePairing) ?? false
         
-        // 自动恢复：若 rawData 缺失，尝试从沙盒 Application Support 重新装载原始文件
-        if raw == nil {
-            if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
-                let fileURL = appSupport.appendingPathComponent("PairingFiles/\(udid).mobiledevicepairing")
-                if let diskData = try? Data(contentsOf: fileURL) {
-                    raw = diskData
-                    if let plist = try? PropertyListSerialization.propertyList(from: diskData, options: [], format: nil) as? [String: Any] {
-                        if eb == nil { eb = plist["EscrowBag"] as? Data }
-                        if mac == nil { mac = plist["WiFiMACAddress"] as? String }
-                        if rk == nil { rk = plist["RootPrivateKey"] as? Data }
-                        if irk == nil { irk = plist["alt_irk"] as? Data }
-                        if rIdent == nil { rIdent = plist["identifier"] as? String }
-                        if pubKey == nil { pubKey = plist["public_key"] as? Data }
-                        if privKey == nil { privKey = plist["private_key"] as? Data }
-                    }
-                }
-            }
-        }
-        
+        // 第 2 批 hotd0g 防御：不再从 Application Support/PairingFiles/ 明文文件轨恢复，
+        // 全部凭证仅从 Keychain 备份（PairingCloudBackupManager）反序列化。
         self.rawData = raw
         self.escrowBagData = eb
         self.wifiMACAddress = mac
@@ -171,14 +179,30 @@ public struct PairingFile: Codable, Equatable {
         return false
     }
     
-    /// 是否包含 iOS 17+ RemotePairing (CDTunnel / RSD) 无线配对凭证
+    /// 面向 UI 的通道能力说明：明确当前文件支持哪些安装通道与兜底要求。
+    public var channelSupportSummary: String {
+        switch (hasLockdownCredentials, hasRemotePairingCredentials) {
+        case (true, true):
+            return "Lockdown + RemotePairing · 双协议互补"
+        case (true, false):
+            return "Lockdown 62078 · 支持 Wi‑Fi 免 VPN 直连"
+        case (false, true):
+            return "RemotePairing · 需要本地回环 VPN"
+        default:
+            return "无有效配对凭证"
+        }
+    }
+
+    /// 是否包含 iOS 17+ RemotePairing (CDTunnel / RSD) 无线配对凭证。
+    /// 注意：不能仅凭 isRemotePairing 布尔值判定有效，必须有真实密钥字段或 rawData 内含密钥，
+    /// 否则从 PairingFileIndex 误解码出的空壳也会被误判为有效。
     public var hasRemotePairingCredentials: Bool {
-        if isRemotePairing || ed25519PrivateKeyData != nil || altIRKData != nil {
+        if ed25519PrivateKeyData != nil || ed25519PublicKeyData != nil || altIRKData != nil {
             return true
         }
         if let raw = rawData,
            let plist = (try? PropertyListSerialization.propertyList(from: raw, options: [], format: nil)) as? [String: Any] {
-            return plist["private_key"] != nil || plist["alt_irk"] != nil
+            return plist["private_key"] != nil || plist["alt_irk"] != nil || plist["public_key"] != nil
         }
         return false
     }
@@ -288,20 +312,8 @@ public struct PairingFile: Codable, Equatable {
         // 3. 检查沙盒历史配对记录并进行字段合并
         var mergedDict = plist
         
-        // 3.2 检查沙盒是否已有历史配对记录并进行自动合并
-        if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
-            let fileURL = appSupport.appendingPathComponent("PairingFiles/\(finalUDID).mobiledevicepairing")
-            if let existingData = try? Data(contentsOf: fileURL),
-               let existingPlist = (try? PropertyListSerialization.propertyList(from: existingData, options: [], format: nil)) as? [String: Any] {
-                for (k, v) in existingPlist {
-                    if mergedDict[k] == nil {
-                        mergedDict[k] = v
-                    }
-                }
-                NSLog("[PairingFile] 已将历史配对字段与新导入字段合并，总键数: %d", mergedDict.count)
-            }
-        }
-        
+        // 第 2 批 hotd0g 防御：已删除 Application Support/PairingFiles/ 文件轨，不再写/读该目录。
+
         // 确保 UDID 正确写入字典
         if mergedDict["UDID"] == nil {
             mergedDict["UDID"] = finalUDID
@@ -346,16 +358,10 @@ public struct PairingFile: Codable, Equatable {
             certSummary = "基础配对记录"
         }
         
-        // 7. 将完整的合并配对文件持久化保存到沙盒 Application Support 目录
+        // 7. 第 2 批 hotd0g 防御：不再落盘 Application Support/PairingFiles/ 明文配对文件；
+        // 完整数据随 PairingFile 存入 Keychain 唯一备份轨。
         let finalData: Data = (try? PropertyListSerialization.data(fromPropertyList: mergedDict, format: .xml, options: 0)) ?? data
-        var savedPath: String? = nil
-        if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
-            let dir = appSupport.appendingPathComponent("PairingFiles", isDirectory: true)
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: nil)
-            let fileURL = dir.appendingPathComponent("\(finalUDID).mobiledevicepairing")
-            try? finalData.write(to: fileURL)
-            savedPath = fileURL.path
-        }
+        let savedPath: String? = nil
         
         return PairingFile(
             udid: finalUDID,
@@ -410,45 +416,50 @@ public struct PairingFile: Codable, Equatable {
         }
         
         // 5. 优先使用 iOS 11.2+ 原生 SecIdentityCreate 直接生成内存 SecIdentity
-        //    SecIdentityCreate 是 Security.framework 的私有符号，Swift SDK 不导出，
-        //    Xcode 16.x 起直接写会报 "cannot find 'SecIdentityCreate' in scope"，这里按符号名绑定。
-        if let identity = GnoixSecIdentityCreate(kCFAllocatorDefault, cert, secKey) {
+        if let createIdentity = gnoixSecIdentityCreateFunction,
+           let identity = createIdentity(kCFAllocatorDefault, cert, secKey)?.takeRetainedValue() {
             return identity
         }
         
-        // 6. 兜底方案：注册至 Keychain 并查询 SecIdentity
+        // 6. 兜底方案：注册至 Keychain 私有组并查询 SecIdentity（第 1 批 hotd0g：统一显式 access group）
         let keyTag = "cn.oily.Gnoix.lockdown.key.\(udid)".data(using: .utf8)!
-        let delKeyQuery: [String: Any] = [
+        let privateGroup = SecureStore.privateAccessGroup
+        var delKeyQuery: [String: Any] = [
             kSecClass as String: kSecClassKey,
             kSecAttrApplicationTag as String: keyTag
         ]
+        if let group = privateGroup { delKeyQuery[kSecAttrAccessGroup as String] = group }
         SecItemDelete(delKeyQuery as CFDictionary)
         
-        let addKeyRefQuery: [String: Any] = [
+        var addKeyRefQuery: [String: Any] = [
             kSecClass as String: kSecClassKey,
             kSecValueRef as String: secKey,
             kSecAttrApplicationTag as String: keyTag,
             kSecAttrIsPermanent as String: true
         ]
+        if let group = privateGroup { addKeyRefQuery[kSecAttrAccessGroup as String] = group }
         SecItemAdd(addKeyRefQuery as CFDictionary, nil)
         
-        let delCertQuery: [String: Any] = [
+        var delCertQuery: [String: Any] = [
             kSecClass as String: kSecClassCertificate,
             kSecValueRef as String: cert
         ]
+        if let group = privateGroup { delCertQuery[kSecAttrAccessGroup as String] = group }
         SecItemDelete(delCertQuery as CFDictionary)
         
-        let certAttrs: [String: Any] = [
+        var certAttrs: [String: Any] = [
             kSecClass as String: kSecClassCertificate,
             kSecValueRef as String: cert
         ]
+        if let group = privateGroup { certAttrs[kSecAttrAccessGroup as String] = group }
         SecItemAdd(certAttrs as CFDictionary, nil)
         
-        let matchQuery: [String: Any] = [
+        var matchQuery: [String: Any] = [
             kSecClass as String: kSecClassIdentity,
             kSecReturnRef as String: true,
             kSecMatchItemList as String: [cert]
         ]
+        if let group = privateGroup { matchQuery[kSecAttrAccessGroup as String] = group }
         var newItem: CFTypeRef?
         if SecItemCopyMatching(matchQuery as CFDictionary, &newItem) == errSecSuccess,
            let newId = newItem {
@@ -470,6 +481,183 @@ public struct PairingFile: Codable, Equatable {
         return false
     }
     
+    /// 将同一设备的互补配对凭证合并为双协议文件：
+    /// - 新文件仅有 RemotePairing（如 iOS 27 端内免电脑配对）时保留已有 Lockdown 证书/主机记录（免 VPN 直连 62078）；
+    /// - 新文件仅有 Lockdown（如 GnoixPair 导出）时保留已有 RemotePairing 密钥（回环 RSD 兜底）。
+    /// UDID 不一致或占位 UDID 时绝不混合，避免串设备。
+    public func mergingComplementaryCredentials(from existing: PairingFile?) -> PairingFile {
+        guard let existing,
+              existing.hasValidCredentials,
+              self.hasValidCredentials else { return self }
+        let newHasLockdown = self.hasLockdownCredentials
+        let newHasRemote = self.hasRemotePairingCredentials
+        let oldHasLockdown = existing.hasLockdownCredentials
+        let oldHasRemote = existing.hasRemotePairingCredentials
+        let mergeLockdown = !newHasLockdown && oldHasLockdown
+        let mergeRemote = !newHasRemote && oldHasRemote
+        guard mergeLockdown || mergeRemote else { return self }
+
+        let newUDID = self.udid.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let oldUDID = existing.udid.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let placeholderUDID = "未绑定设备UDID"
+        guard !newUDID.isEmpty, !oldUDID.isEmpty,
+              newUDID != placeholderUDID, oldUDID != placeholderUDID,
+              newUDID == oldUDID else {
+            NSLog("[PairingFile] ⚠️ 配对凭证 UDID 不一致，跳过跨设备合并 (当前=%@, 已有=%@)", self.udid, existing.udid)
+            return self
+        }
+
+        func plistDict(_ raw: Data?) -> [String: Any] {
+            guard let raw,
+                  let parsed = try? PropertyListSerialization.propertyList(from: raw, options: [], format: nil) as? [String: Any] else {
+                return [:]
+            }
+            return parsed
+        }
+        let oldDict = plistDict(existing.rawData)
+        let newDict = plistDict(self.rawData)
+        var mergedDict = oldDict
+        for (key, value) in newDict {
+            mergedDict[key] = value
+        }
+        mergedDict["UDID"] = self.udid
+
+        func copyExisting(_ key: String, fallback: Any?) {
+            let value: Any? = oldDict[key] ?? fallback
+            if let value { mergedDict[key] = value }
+        }
+
+        if mergeLockdown {
+            copyExisting("HostCertificate", fallback: existing.hostCertificateData)
+            copyExisting("HostPrivateKey", fallback: existing.hostPrivateKeyData)
+            copyExisting("DeviceCertificate", fallback: existing.deviceCertificateData)
+            copyExisting("RootCertificate", fallback: existing.rootCertificateData)
+            copyExisting("RootPrivateKey", fallback: existing.rootPrivateKeyData)
+            copyExisting("EscrowBag", fallback: existing.escrowBagData)
+            copyExisting("WiFiMACAddress", fallback: existing.wifiMACAddress)
+            copyExisting("SystemBUID", fallback: existing.systemBUID)
+            copyExisting("HostID", fallback: existing.hostID)
+        }
+        if mergeRemote {
+            copyExisting("public_key", fallback: existing.ed25519PublicKeyData)
+            copyExisting("private_key", fallback: existing.ed25519PrivateKeyData)
+            copyExisting("identifier", fallback: existing.remoteIdentifier)
+            copyExisting("alt_irk", fallback: existing.altIRKData)
+        }
+
+        guard let mergedData = try? PropertyListSerialization.data(fromPropertyList: mergedDict, format: .xml, options: 0) else {
+            NSLog("[PairingFile] ⚠️ 互补配对凭证合并序列化失败，保留导入文件")
+            return self
+        }
+
+        let finalHasLockdown = newHasLockdown || mergeLockdown
+        let finalHasRemote = newHasRemote || mergeRemote
+        let summary: String? = (finalHasLockdown && finalHasRemote)
+            ? "双协议配对就绪 (Lockdown 62078 免 VPN 直连 + RemotePairing RSD 回环)"
+            : self.deviceCertSummary
+
+        let merged = PairingFile(
+            udid: self.udid,
+            systemBUID: newHasLockdown ? self.systemBUID : existing.systemBUID,
+            hostID: newHasLockdown ? self.hostID : existing.hostID,
+            hostCertificateData: newHasLockdown ? self.hostCertificateData : existing.hostCertificateData,
+            hostPrivateKeyData: newHasLockdown ? self.hostPrivateKeyData : existing.hostPrivateKeyData,
+            deviceCertificateData: newHasLockdown ? self.deviceCertificateData : existing.deviceCertificateData,
+            rootCertificateData: newHasLockdown ? self.rootCertificateData : existing.rootCertificateData,
+            rawData: mergedData,
+            escrowBagData: newHasLockdown ? self.escrowBagData : existing.escrowBagData,
+            wifiMACAddress: newHasLockdown ? self.wifiMACAddress : existing.wifiMACAddress,
+            rootPrivateKeyData: newHasLockdown ? self.rootPrivateKeyData : existing.rootPrivateKeyData,
+            altIRKData: newHasRemote ? self.altIRKData : existing.altIRKData,
+            remoteIdentifier: newHasRemote ? self.remoteIdentifier : existing.remoteIdentifier,
+            ed25519PublicKeyData: newHasRemote ? self.ed25519PublicKeyData : existing.ed25519PublicKeyData,
+            ed25519PrivateKeyData: newHasRemote ? self.ed25519PrivateKeyData : existing.ed25519PrivateKeyData,
+            isRemotePairing: finalHasRemote,
+            deviceCertSummary: summary,
+            importedDate: self.importedDate,
+            localFilePath: self.localFilePath
+        )
+        NSLog("[PairingFile] ♻️ 已合并同一设备互补配对凭证: Lockdown=%@ RemotePairing=%@ (UDID: %@)",
+              finalHasLockdown ? "有" : "无",
+              finalHasRemote ? "有" : "无",
+              merged.udid)
+        return merged
+    }
+
+    /// 剥离失效的 Lockdown 半边凭证，仅保留可用的 RemotePairing 凭证；若不含有效 RemotePairing 则返回 nil。
+    public func strippingLockdownCredentials() -> PairingFile? {
+        guard hasRemotePairingCredentials else { return nil }
+        var dict = (try? PropertyListSerialization.propertyList(from: rawData ?? Data(), options: [], format: nil) as? [String: Any]) ?? [:]
+        for key in ["HostCertificate", "HostPrivateKey", "DeviceCertificate", "RootCertificate", "RootPrivateKey", "EscrowBag", "WiFiMACAddress", "SystemBUID", "HostID"] {
+            dict.removeValue(forKey: key)
+        }
+        dict["UDID"] = self.udid
+        if let alt = altIRKData, dict["alt_irk"] == nil { dict["alt_irk"] = alt }
+        if let rem = remoteIdentifier, dict["identifier"] == nil && dict["remote_identifier"] == nil { dict["identifier"] = rem }
+        if let pub = ed25519PublicKeyData, dict["public_key"] == nil { dict["public_key"] = pub }
+        if let priv = ed25519PrivateKeyData, dict["private_key"] == nil { dict["private_key"] = priv }
+        let strippedData = try? PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0)
+        return PairingFile(
+            udid: self.udid,
+            systemBUID: nil,
+            hostID: nil,
+            hostCertificateData: nil,
+            hostPrivateKeyData: nil,
+            deviceCertificateData: nil,
+            rootCertificateData: nil,
+            rawData: strippedData,
+            escrowBagData: nil,
+            wifiMACAddress: nil,
+            rootPrivateKeyData: nil,
+            altIRKData: self.altIRKData,
+            remoteIdentifier: self.remoteIdentifier,
+            ed25519PublicKeyData: self.ed25519PublicKeyData,
+            ed25519PrivateKeyData: self.ed25519PrivateKeyData,
+            isRemotePairing: true,
+            deviceCertSummary: "RemotePairing（需 10.7.0.1 回环 VPN）",
+            importedDate: self.importedDate,
+            localFilePath: self.localFilePath
+        )
+    }
+
+    /// 剥离失效的 RemotePairing 半边凭证，仅保留可用的 Lockdown 凭证；若不含有效 Lockdown 则返回 nil。
+    public func strippingRemotePairingCredentials() -> PairingFile? {
+        guard hasLockdownCredentials else { return nil }
+        var dict = (try? PropertyListSerialization.propertyList(from: rawData ?? Data(), options: [], format: nil) as? [String: Any]) ?? [:]
+        for key in ["public_key", "private_key", "identifier", "remote_identifier", "alt_irk"] {
+            dict.removeValue(forKey: key)
+        }
+        dict["UDID"] = self.udid
+        if let b = systemBUID, dict["SystemBUID"] == nil { dict["SystemBUID"] = b }
+        if let h = hostID, dict["HostID"] == nil { dict["HostID"] = h }
+        if let c = hostCertificateData, dict["HostCertificate"] == nil { dict["HostCertificate"] = c }
+        if let k = hostPrivateKeyData, dict["HostPrivateKey"] == nil { dict["HostPrivateKey"] = k }
+        if let d = deviceCertificateData, dict["DeviceCertificate"] == nil { dict["DeviceCertificate"] = d }
+        if let r = rootCertificateData, dict["RootCertificate"] == nil { dict["RootCertificate"] = r }
+        let strippedData = try? PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0)
+        return PairingFile(
+            udid: self.udid,
+            systemBUID: self.systemBUID,
+            hostID: self.hostID,
+            hostCertificateData: self.hostCertificateData,
+            hostPrivateKeyData: self.hostPrivateKeyData,
+            deviceCertificateData: self.deviceCertificateData,
+            rootCertificateData: self.rootCertificateData,
+            rawData: strippedData,
+            escrowBagData: self.escrowBagData,
+            wifiMACAddress: self.wifiMACAddress,
+            rootPrivateKeyData: self.rootPrivateKeyData,
+            altIRKData: nil,
+            remoteIdentifier: nil,
+            ed25519PublicKeyData: nil,
+            ed25519PrivateKeyData: nil,
+            isRemotePairing: false,
+            deviceCertSummary: "Lockdown（免 VPN 直连）",
+            importedDate: self.importedDate,
+            localFilePath: self.localFilePath
+        )
+    }
+
     /// 更新当前配对文件所绑定的设备 UDID 并返回新副本
     public func updatingUDID(_ newUDID: String) -> PairingFile {
         var merged = (try? PropertyListSerialization.propertyList(from: rawData ?? Data(), options: [], format: nil) as? [String: Any]) ?? [:]

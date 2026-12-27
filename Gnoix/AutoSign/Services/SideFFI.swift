@@ -174,9 +174,16 @@ enum SideFFI {
         OpaquePointer                                                          // client
     ) -> UnsafeMutablePointer<IdeviceFfiError>?
 
+    typealias FnHeartbeatConnectRsd = @convention(c) (
+        OpaquePointer,                                                         // adapter
+        OpaquePointer,                                                         // handshake
+        UnsafeMutablePointer<OpaquePointer?>?                                  // out client
+    ) -> UnsafeMutablePointer<IdeviceFfiError>?
+
     typealias FnHeartbeatClientFree = @convention(c) (OpaquePointer?) -> Void
 
     static let heartbeatConnect: FnHeartbeatConnect? = loadIDevice("heartbeat_connect")
+    static let heartbeatConnectRsd: FnHeartbeatConnectRsd? = loadIDevice("heartbeat_connect_rsd")
     static let heartbeatGetMarco: FnHeartbeatGetMarco? = loadIDevice("heartbeat_get_marco")
     static let heartbeatSendPolo: FnHeartbeatSendPolo? = loadIDevice("heartbeat_send_polo")
     static let heartbeatClientFree: FnHeartbeatClientFree? = loadIDevice("heartbeat_client_free")
@@ -228,6 +235,90 @@ enum SideFFI {
         UnsafeMutableRawPointer?                                               // ptr
     ) -> Void
 
+    // MARK: - lockdownd / image_mounter / cryptex 开发者镜像 (DDI) 挂载符号
+    typealias FnLockdowndConnectRsd = @convention(c) (
+        OpaquePointer,                                                         // adapter
+        OpaquePointer,                                                         // handshake
+        UnsafeMutablePointer<OpaquePointer?>?                                  // out_client
+    ) -> UnsafeMutablePointer<IdeviceFfiError>?
+
+    typealias FnLockdowndGetValue = @convention(c) (
+        OpaquePointer,                                                         // client
+        UnsafePointer<CChar>?,                                                 // key
+        UnsafePointer<CChar>?,                                                 // domain
+        UnsafeMutablePointer<plist_t?>?                                        // out_plist
+    ) -> UnsafeMutablePointer<IdeviceFfiError>?
+
+    typealias FnLockdowndClientFree = @convention(c) (
+        OpaquePointer?                                                         // client
+    ) -> Void
+
+    typealias FnPlistGetStringPtr = @convention(c) (
+        plist_t?,                                                              // plist node
+        UnsafeMutablePointer<UInt64>?                                          // out length
+    ) -> UnsafePointer<CChar>?
+
+    typealias FnPlistGetUintVal = @convention(c) (
+        plist_t?,                                                              // plist integer node
+        UnsafeMutablePointer<UInt64>?                                          // out value
+    ) -> Void
+
+    typealias FnImageMounterConnectRsd = @convention(c) (
+        OpaquePointer,                                                         // adapter
+        OpaquePointer,                                                         // handshake
+        UnsafeMutablePointer<OpaquePointer?>?                                  // out_client
+    ) -> UnsafeMutablePointer<IdeviceFfiError>?
+
+    typealias FnImageMounterFree = @convention(c) (
+        OpaquePointer?                                                         // client
+    ) -> Void
+
+    typealias FnImageMounterCopyDevices = @convention(c) (
+        OpaquePointer,                                                         // client
+        UnsafeMutablePointer<UnsafeMutablePointer<plist_t?>?>?,                // out_devices
+        UnsafeMutablePointer<Int>?                                             // out_count
+    ) -> UnsafeMutablePointer<IdeviceFfiError>?
+
+    typealias FnImageMounterMountPersonalizedRsd = @convention(c) (
+        OpaquePointer,                                                         // client
+        OpaquePointer,                                                         // adapter
+        OpaquePointer,                                                         // handshake
+        UnsafePointer<UInt8>?,                                                 // image
+        Int,                                                                   // image_len
+        UnsafePointer<UInt8>?,                                                 // trust_cache
+        Int,                                                                   // trust_cache_len
+        UnsafePointer<UInt8>?,                                                 // build_manifest
+        Int,                                                                   // build_manifest_len
+        UnsafeRawPointer?,                                                     // info_plist
+        UInt64                                                                 // unique_chip_id
+    ) -> UnsafeMutablePointer<IdeviceFfiError>?
+
+    typealias FnCryptex1AssetsLoad = @convention(c) (
+        UnsafePointer<CChar>,                                                  // restore_dir
+        UnsafeMutablePointer<OpaquePointer?>?                                  // out_handle
+    ) -> UnsafeMutablePointer<IdeviceFfiError>?
+
+    typealias FnCryptex1AssetsFree = @convention(c) (
+        OpaquePointer?                                                         // handle
+    ) -> Void
+
+    typealias FnCryptexdInstalledDdi = @convention(c) (
+        OpaquePointer,                                                         // adapter
+        OpaquePointer,                                                         // handshake
+        UnsafeMutablePointer<OpaquePointer?>?                                  // out_installed
+    ) -> UnsafeMutablePointer<IdeviceFfiError>?
+
+    typealias FnCryptexdInstallDdi = @convention(c) (
+        OpaquePointer,                                                         // adapter
+        OpaquePointer,                                                         // handshake
+        OpaquePointer,                                                         // assets
+        UnsafeMutablePointer<OpaquePointer?>?                                  // out_installed
+    ) -> UnsafeMutablePointer<IdeviceFfiError>?
+
+    typealias FnCryptexdFreeInstalledCryptex = @convention(c) (
+        OpaquePointer?                                                         // installed
+    ) -> Void
+
     // MARK: - debug_proxy 调试与 JIT 挂载符号
     typealias FnDebugProxyConnectRsd = @convention(c) (
         OpaquePointer,                                                         // adapter
@@ -268,6 +359,10 @@ enum SideFFI {
         Int                                                                    // len
     ) -> UnsafeMutablePointer<IdeviceFfiError>?
 
+    typealias FnDebugProxySendAck = @convention(c) (
+        OpaquePointer                                                          // proxy
+    ) -> UnsafeMutablePointer<IdeviceFfiError>?
+
     typealias FnDebugProxySetAckMode = @convention(c) (
         OpaquePointer,                                                         // proxy
         Int32                                                                  // enabled
@@ -298,6 +393,24 @@ enum SideFFI {
     static let plistDictGetItem: FnPlistDictGetItem = loadPreferIDevice("plist_dict_get_item")
     static let plistGetStringVal: FnPlistGetStringVal = loadPreferIDevice("plist_get_string_val")
     static let plistMemFree: FnPlistMemFree = loadPreferIDevice("plist_mem_free")
+
+    // MARK: - 开发者镜像 (DDI) 挂载符号（iOS 17.4+ RSD / Cryptex）
+    static let lockdowndConnectRsd: FnLockdowndConnectRsd? = loadOptionalFromIDevice("lockdownd_connect_rsd")
+    static let lockdowndGetValue: FnLockdowndGetValue? = loadOptionalFromIDevice("lockdownd_get_value")
+    static let lockdowndClientFree: FnLockdowndClientFree? = loadOptionalFromIDevice("lockdownd_client_free")
+    static let plistGetStringPtr: FnPlistGetStringPtr? = loadOptionalFromIDevice("plist_get_string_ptr")
+    static let plistGetUintVal: FnPlistGetUintVal? = loadOptionalFromIDevice("plist_get_uint_val")
+
+    static let imageMounterConnectRsd: FnImageMounterConnectRsd? = loadOptionalFromIDevice("image_mounter_connect_rsd")
+    static let imageMounterFree: FnImageMounterFree? = loadOptionalFromIDevice("image_mounter_free")
+    static let imageMounterCopyDevices: FnImageMounterCopyDevices? = loadOptionalFromIDevice("image_mounter_copy_devices")
+    static let imageMounterMountPersonalizedRsd: FnImageMounterMountPersonalizedRsd? = loadOptionalFromIDevice("image_mounter_mount_personalized_rsd")
+
+    static let cryptex1AssetsLoad: FnCryptex1AssetsLoad? = loadOptionalFromIDevice("cryptex1_assets_load")
+    static let cryptex1AssetsFree: FnCryptex1AssetsFree? = loadOptionalFromIDevice("cryptex1_assets_free")
+    static let cryptexdInstalledDdi: FnCryptexdInstalledDdi? = loadOptionalFromIDevice("cryptexd_installed_ddi")
+    static let cryptexdInstallDdi: FnCryptexdInstallDdi? = loadOptionalFromIDevice("cryptexd_install_ddi")
+    static let cryptexdFreeInstalledCryptex: FnCryptexdFreeInstalledCryptex? = loadOptionalFromIDevice("cryptexd_free_installed_cryptex")
 
     // MARK: - RemotePairing / RSD / Tunnel 动态加载符号 (彻底杜绝静态链接依赖)
     typealias FnRpPairingFileRead = @convention(c) (UnsafePointer<CChar>, UnsafeMutablePointer<OpaquePointer?>) -> UnsafeMutablePointer<IdeviceFfiError>?
@@ -378,6 +491,7 @@ enum SideFFI {
     static let debugProxyReadResponse: FnDebugProxyReadResponse? = loadIDevice("debug_proxy_read_response")
     static let debugProxyRead: FnDebugProxyRead? = loadIDevice("debug_proxy_read")
     static let debugProxySendRaw: FnDebugProxySendRaw? = loadIDevice("debug_proxy_send_raw")
+    static let debugProxySendAck: FnDebugProxySendAck? = loadIDevice("debug_proxy_send_ack")
     static let debugProxySetAckMode: FnDebugProxySetAckMode? = loadIDevice("debug_proxy_set_ack_mode")
 
     // MARK: - RemotePairing 免电脑端内配对符号
@@ -457,6 +571,15 @@ enum SideFFI {
         let bundlePath = Bundle.main.bundleURL.appendingPathComponent("Frameworks/IDevice.framework/IDevice").path
         if let h = dlopen(bundlePath, RTLD_LAZY | RTLD_LOCAL) {
             NSLog("[SideFFI] ✅ 成功从 App Bundle 加载 IDevice: %@", bundlePath)
+            return h
+        }
+        // App Extension（如 LiveProcess.appex）的 Bundle.main 位于 PlugIns/LiveProcess.appex，需要回溯两级至宿主 Frameworks/
+        let parentFrameworksPath = Bundle.main.bundleURL
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Frameworks/IDevice.framework/IDevice").path
+        if let h = dlopen(parentFrameworksPath, RTLD_LAZY | RTLD_LOCAL) {
+            NSLog("[SideFFI] ✅ 成功从宿主 Bundle Frameworks 加载 IDevice: %@", parentFrameworksPath)
             return h
         }
         if let h = dlopen("@rpath/IDevice.framework/IDevice", RTLD_LAZY | RTLD_LOCAL) {

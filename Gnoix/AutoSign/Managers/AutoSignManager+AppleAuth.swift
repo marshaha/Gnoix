@@ -106,17 +106,19 @@ extension AutoSignManager {
             completion?(false, alertMessage)
             return
         }
-        if config.anisetteServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if config.anisetteMode == .remoteOnly,
+           config.anisetteServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             alertMessage = "请先填写 Anisette 服务器地址"
             showingAlert = true
             completion?(false, alertMessage)
             return
         }
         
+        resetTwoFactorRecoveryState()
         isLoggingInApple = true
         isProcessing = true
-        progress = 0.2
-        statusMessage = "正在连接苹果服务器并进行开发者签名认证..."
+        progress = 0.12
+        statusMessage = "正在连接 Apple 登录服务…"
         
         print("\n[AutoSignManager] 📱 用户触发 Apple ID 授权登录: \(targetAppleID)")
         Task {
@@ -124,7 +126,16 @@ extension AutoSignManager {
                 try await AppleAuthService.shared.startLogin(
                     appleID: targetAppleID,
                     password: pwd,
-                    anisetteServerURL: config.anisetteServerURL
+                    anisetteServerURL: config.anisetteServerURL,
+                    onStatusUpdate: { [weak self] message, stepProgress in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.isLoggingInApple else { return }
+                            self.statusMessage = message
+                            if let stepProgress {
+                                self.progress = max(self.progress, stepProgress)
+                            }
+                        }
+                    }
                 )
                 
                 try? await Task.sleep(nanoseconds: 350_000_000)
@@ -144,7 +155,7 @@ extension AutoSignManager {
                     self.coolingHistoryAppIDs = self.loadActiveCoolingHistoryAppIDs(for: self.config.appleID)
                     UserDefaults.standard.set(true, forKey: self.isLoggedInAppleKey)
                     self.progress = 1.0
-                    let msg = "🎉 Apple ID 认证成功！已建立开发者签名会话，并自动为您同步配置沙盒容器免 JIT 证书。"
+                    let msg = "Apple ID 登录成功，已保存开发者会话，正在后台同步账号配额与证书。"
                     self.alertMessage = msg
                     self.showingAlert = true
                     completion?(true, msg)
@@ -197,15 +208,15 @@ extension AutoSignManager {
                     var friendlyMsg = rawErr
                     
                     if rawErr.contains("-29004") {
-                        friendlyMsg = "Apple 认证环境未授权 (-29004)\n\n【成因分析】:\n当前 Apple ID 命中苹果设备合法性校验，或 Anisette 节点未完成 V3 设备激活。\n\n💡 解决建议：\n1. 切换至其他可用的 Anisette 服务器节点 (例如 https://new.ani.sidestore.io)；\n2. 点击「重置指纹」后重新登录，留意系统弹出的 6 位验证码推送。"
+                        friendlyMsg = "Apple 认证未授权 (-29004)\n\n设备指纹校验未通过或节点未就绪。请前往「容器 → 设置 → Anisette 引擎」切换模式或节点，必要时重置设备身份后重新登录。"
                     } else if rawErr.contains("-80045") {
-                        friendlyMsg = "Apple 认证被拒绝 (-80045)\n\n【成因分析】:\n客户端 Client-Info / User-Agent 与当前 Anisette 节点特征不匹配，或残留旧指纹缓存。\n\n💡 解决建议：\n1. 点击下方「自动获取节点特征」按钮，自动对齐特征；\n2. 点击「重置缓存」清理本地旧指纹残留；\n3. 推荐使用专用穿透服务器 (https://ani3.stikstore.app) 获得最佳稳定性；\n4. 切勿连续频繁点击重试，避免被苹果锁定 IP。"
+                        friendlyMsg = "Apple 认证被拒绝 (-80045)\n\n设备特征与当前 Anisette 节点不匹配，或存在旧凭证残留。请前往「容器 → 设置 → Anisette 引擎」切换为「端内优先」或更换节点后重试，切勿短时间连续重试。"
                     } else if rawErr.contains("-80046") {
-                        friendlyMsg = "Apple 认证会话不同步 (-80046)\n\n【成因分析】:\nAnisette 机器凭证状态与 Apple 服务器临时失步，或 2FA 会话超时。\n\n💡 解决建议：\n1. 推荐使用专用穿透服务器 (https://ani3.stikstore.app) 稳定直登；\n2. 留意屏幕弹出的官方「Apple ID 登录请求」验证码并填入；\n3. 切勿频繁清空重置设备缓存，保持机器凭据稳定。"
+                        friendlyMsg = "Apple 认证会话不同步 (-80046)\n\nAnisette 凭证失步或 2FA 会话超时。请稍候重试并及时填入系统弹出的 6 位验证码；如反复出现，可在「容器 → 设置 → Anisette 引擎」切换模式或节点。"
                     } else if rawErr.contains("22411") {
-                        friendlyMsg = "Apple 认证被拒绝 (22411)\n\n原因: 客户端设备类型未被授权，或存在未同意的 Apple ID 协议条款。\n💡 解决建议: 请先在浏览器登录 appleid.apple.com 同意最新条款后重试。"
+                        friendlyMsg = "Apple 认证被拒绝 (22411)\n\n请先在浏览器登录 appleid.apple.com 同意最新条款，或确认账号状态正常后再试。"
                     } else if rawErr.contains("GrandSlam error") {
-                        friendlyMsg = "Apple 认证被拒绝\n\n【服务端原始报错】:\n\(rawErr)\n\n💡 排查建议：\n1. 若包含 -22406 或 503，通常为多次失败触发苹果临时安全风控，需静置 15~30 分钟或切换手机 4G/5G 热点；\n2. 自建 Anisette 容器可尝试重启/重建容器以刷新硬件设备指纹；\n3. 亦可在界面切换其他官方或备用节点重试。"
+                        friendlyMsg = "Apple 认证被拒绝\n\n\(rawErr)\n\n若出现 -22406 或 503，通常为多次尝试触发临时风控，建议静置 15~30 分钟或切换网络后再试；也可在「容器 → 设置 → Anisette 引擎」切换模式或节点。"
                     }
                     
                     self.statusMessage = "登录失败: \(rawErr)"
@@ -244,12 +255,21 @@ extension AutoSignManager {
         }
     }
     
+    /// 重置 2FA 短信投递恢复状态
+    private func resetTwoFactorRecoveryState() {
+        showingTwoFactorSMSRecovery = false
+        twoFactorSMSRecoveryMessage = ""
+        twoFactorSMSAllowsTrustedDevice = true
+        twoFactorSMSAttemptsRemaining = 3
+    }
+
     /// 拉取当前 Apple ID 绑定的受信任手机号列表（供 2FA 弹窗切换短信验证；若为无受信任设备的纯短信账号自动切到 sms 通道，不重复发短信）
     public func loadTwoFactorTrustedPhones() {
         ALTAppleAPI.shared.fetchTrustedPhoneNumbers { [weak self] phones, _ in
             guard let self else { return }
             let rawList = phones ?? []
             let noTrusted = (rawList.first?["noTrustedDevices"] as? NSNumber)?.boolValue ?? false
+            let allowsTrusted = (rawList.first?["allowsTrustedDevice"] as? NSNumber)?.boolValue ?? !noTrusted
             let mapped: [(id: Int, display: String)] = rawList.compactMap { dict in
                 let pid = (dict["id"] as? NSNumber)?.intValue ?? 1
                 let num = (dict["numberWithDialCode"] as? String) ?? "受信任手机号"
@@ -261,6 +281,7 @@ extension AutoSignManager {
                    !self.twoFactorTrustedPhones.contains(where: { $0.id == self.twoFactorSelectedPhoneID }) {
                     self.twoFactorSelectedPhoneID = first.id
                 }
+                self.twoFactorSMSAllowsTrustedDevice = allowsTrusted && !noTrusted
                 if noTrusted {
                     self.twoFactorMethod = "sms"
                 }
@@ -273,6 +294,7 @@ extension AutoSignManager {
         guard !isSendingTwoFactorCode else { return }
         let targetID = phoneID ?? twoFactorSelectedPhoneID
         twoFactorSelectedPhoneID = targetID
+        showingTwoFactorSMSRecovery = false
         isSendingTwoFactorCode = true
         statusMessage = "正在发送短信验证码..."
 
@@ -283,12 +305,51 @@ extension AutoSignManager {
                 if success {
                     self.twoFactorMethod = "sms"
                     self.twoFactorCode = ""
+                    self.resetTwoFactorRecoveryState()
                     self.statusMessage = "✅ 短信验证码已发送，请输入收到的 6 位数字"
                 } else {
-                    self.statusMessage = "⚠️ 短信发送失败：\(error?.localizedDescription ?? "请稍后重试")"
+                    let nsErr = error as NSError?
+                    let info = nsErr?.userInfo ?? [:]
+                    let recoverable = (info["ALTAppleAPISMSRecoverable"] as? NSNumber)?.boolValue ?? false
+                    let allowsTrusted = (info["ALTAppleAPISMSAllowsTrustedDevice"] as? NSNumber)?.boolValue ?? self.twoFactorSMSAllowsTrustedDevice
+                    let remaining = (info["ALTAppleAPISMSAttemptsRemaining"] as? NSNumber)?.intValue ?? 0
+                    let httpStatus = (info["ALTAppleAPISMSHTTPStatus"] as? NSNumber)?.intValue ?? 0
+                    let msg = error?.localizedDescription ?? "请稍后重试"
+                    if recoverable {
+                        self.twoFactorSMSAllowsTrustedDevice = allowsTrusted
+                        self.twoFactorSMSAttemptsRemaining = remaining
+                        self.twoFactorSMSRecoveryMessage = httpStatus > 0
+                            ? "短信发送失败（HTTP \(httpStatus)）：\(msg)"
+                            : "短信发送失败：\(msg)"
+                        self.statusMessage = "⚠️ 短信发送失败，请重新选择手机号或改用受信任设备"
+                        self.showingTwoFactorSMSRecovery = true
+                    } else {
+                        self.statusMessage = "⚠️ 短信发送失败：\(msg)"
+                    }
                 }
             }
         }
+    }
+
+    /// 短信投递失败后重试指定手机号
+    public func retryTwoFactorSMSAfterRecovery(phoneID: Int) {
+        guard twoFactorSMSAttemptsRemaining > 0 else {
+            showingTwoFactorSMSRecovery = false
+            return
+        }
+        showingTwoFactorSMSRecovery = false
+        requestTwoFactorSMS(phoneID: phoneID)
+    }
+
+    /// 短信投递失败后切换回受信任设备弹窗验证
+    public func switchToTrustedDeviceAfterSMSFailure() {
+        showingTwoFactorSMSRecovery = false
+        resendTrustedDeviceTwoFactor()
+    }
+
+    /// 取消本次短信投递恢复选择
+    public func cancelTwoFactorSMSRecovery() {
+        showingTwoFactorSMSRecovery = false
     }
 
     /// 切换回受信任设备弹窗并重新推送 6 位验证码
@@ -304,6 +365,7 @@ extension AutoSignManager {
                 if success {
                     self.twoFactorMethod = "trusteddevice"
                     self.twoFactorCode = ""
+                    self.resetTwoFactorRecoveryState()
                     self.statusMessage = "✅ 已重新推送至受信任设备弹窗"
                 } else {
                     self.statusMessage = "⚠️ 弹窗推送失败：\(error?.localizedDescription ?? "可改用短信验证")"
@@ -319,12 +381,11 @@ extension AutoSignManager {
         }
         let cleanCode = twoFactorCode.trimmingCharacters(in: .whitespacesAndNewlines)
         guard cleanCode.count == 6 else { return }
-        print("📱 [AutoSignManager] 用户提交 2FA 验证码: \(cleanCode)")
-        NSLog("[AutoSignManager] 📱 用户提交 2FA 验证码: %@", cleanCode)
+        NSLog("[AutoSignManager] 📱 正在提交 6 位双重认证验证码")
         
         isProcessing = true
         progress = 0.5
-        statusMessage = "正在提交 6 位验证码..."
+        statusMessage = "正在校验 6 位验证码…"
         
         if SigningBackendRegistry.shared.current.isWaitingForTwoFactor {
             print("📱 [AutoSignManager] 正在向 SideSignerService (Rust) 提供 2FA 验证码...")
@@ -357,8 +418,9 @@ extension AutoSignManager {
                     UserDefaults.standard.set(true, forKey: self.isLoggedInAppleKey)
                     self.showingTwoFactorInput = false
                     self.twoFactorCode = ""
+                    self.resetTwoFactorRecoveryState()
                     self.progress = 1.0
-                    self.alertMessage = "🎉 验证成功！已持久化保存开发者会话，并自动为您同步配置沙盒容器免 JIT 证书。"
+                    self.alertMessage = "双重认证通过，已保存开发者会话，正在后台同步账号配额与证书。"
                     self.showingAlert = true
                 }
                 _ = await self.fetchAccountAppIDs()
@@ -411,10 +473,12 @@ extension AutoSignManager {
         if SigningBackendRegistry.shared.current.isWaitingForTwoFactor {
             SigningBackendRegistry.shared.current.cancelTwoFactor()
         }
+        AppleAuthService.shared.cancelTwoFactor()
         pendingAppleID = nil
         pendingPassword = nil
         showingTwoFactorInput = false
         twoFactorCode = ""
+        resetTwoFactorRecoveryState()
         isProcessing = false
     }
     
@@ -431,6 +495,7 @@ extension AutoSignManager {
         SecureStore.removeValue(for: "wftv_apple_session_token")
         applePassword = ""
         config.appleID = ""
+        resetTwoFactorRecoveryState()
         saveConfig()
         isLoggedInApple = false
         UserDefaults.standard.set(false, forKey: isLoggedInAppleKey)
@@ -446,8 +511,9 @@ extension AutoSignManager {
     
     /// 后台静默同步 Apple ID 开发证书至内置沙盒容器 (免去用户手动点击“同步至容器免 JIT”)
     public func silentSyncAppleCertificateToContainer() async {
-        // 若用户已配置独立 P12 证书，优先尊重独立证书，不覆盖
-        guard !hasCustomCertificate else { return }
+        // 仅当宿主本身为分发证书直签模式时跳过 Apple ID 容器同步；ID 签名宿主即使导入了独立 P12 也要保留沙盒免 JIT 证书同步
+        guard !isAdHocDirectSignMode else { return }
+        let operationStart = Date()
         do {
             let randomP12Pass = GnoixContainerManager.getOrCreateRandomJITLessPassword()
             let (p12Data, p12Password, _) = try await AppleAuthService.shared.fetchOrCreateDevelopmentCertificateP12(
@@ -455,23 +521,51 @@ extension AutoSignManager {
                 anisetteServerURL: config.anisetteServerURL
             )
             if p12Data.count >= 500 {
+                let (p12TeamID, _, p12SHA1) = GnoixContainerManager.getP12CertificateInfo(p12Data: p12Data, password: p12Password)
+                let (hostTeamID, hostCertItems, _) = GnoixContainerManager.getHostProvisioningProfileDetails()
+                let hostSHA1Set = Set(hostCertItems.map { $0.sha1.lowercased() })
+                let p12SHA1Lower = p12SHA1?.lowercased() ?? ""
+
                 GnoixContainerManager.shared.saveJITLessCertificate(p12Data: p12Data, password: p12Password)
-                GnoixContainerManager.shared.invalidateAllContainerSignatures()
-                NSLog("[AutoSignManager] ✅ 已在后台自动静默同步 Apple ID 开发证书至内置沙盒容器 (免 JIT 已就绪)")
+                if !p12SHA1Lower.isEmpty && hostSHA1Set.contains(p12SHA1Lower) {
+                    GnoixContainerManager.shared.invalidateAllContainerSignatures()
+                    NSLog("[AutoSignManager] ✅ 已在后台自动静默同步 Apple ID 开发证书至内置沙盒容器 (免 JIT 已就绪)")
+                } else {
+                    // 宿主描述文件暂未包含该新证书时，先不盲目清空已有容器签名；
+                    // 若同 Team 且已具备配对文件，直接尝试 50ms 轻同步描述文件（免整包重签宿主）。
+                    let isSameTeam = (hostTeamID?.isEmpty == false && p12TeamID?.isEmpty == false)
+                        ? (hostTeamID!.caseInsensitiveCompare(p12TeamID!) == .orderedSame)
+                        : false
+                    if isSameTeam, let pairing = pairingFile, pairing.hasValidCredentials {
+                        let syncRes = await lightweightSyncHostProfileForCertMatch(targetCertSHA1: p12SHA1Lower)
+                        if syncRes.success {
+                            NSLog("[AutoSignManager] 🎉 登录后已通过轻同步对齐宿主描述文件（免重签宿主）")
+                        } else {
+                            NSLog("[AutoSignManager] ℹ️ 登录后自动轻同步未完成 (%@)，保留现有容器签名待用户处理", syncRes.message)
+                        }
+                    } else {
+                        NSLog("[AutoSignManager] ℹ️ 新证书已保存至沙盒，待导入配对文件轻同步或重签宿主后生效")
+                    }
+                }
             }
         } catch {
             let errStr = error.localizedDescription
             NSLog("[AutoSignManager] ⚠️ 后台静默同步容器证书暂未完成 (将在首次签名时自动补齐): %@", errStr)
             let is7460 = errStr.contains("7460")
                 || errStr.contains("3250")
-                || errStr.contains("Maximum number of certificates")
-                || errStr.contains("云端已存在活跃的开发证书")
+                || errStr.lowercased().contains("maximum number of certificates")
             if is7460 {
-                await MainActor.run {
-                    self.presentCloudCertificatesFor7460(
-                        reason: "登录成功，但检测到云端开发证书已达上限 (7460)。请在下方查看现有云端证书，自行选择撤销哪一张以生成本机新证书，或点击右上角「暂不撤销」。"
-                    )
+                // 统一走 BariStore 式单张撤销决策，撤销后自动重试证书同步
+                if consumeCertReuseBlock(
+                    since: operationStart,
+                    context: .syncAppleCertificateToContainer,
+                    fallbackMessage: errStr
+                ) {
+                    statusMessage = "⏸ 证书同步遇到 7460，请选择要撤销的证书后自动继续。"
+                    return
                 }
+                alertMessage = "同步 Apple ID 证书未完成：\(errStr)"
+                showingAlert = true
             }
         }
     }
@@ -507,6 +601,11 @@ extension AutoSignManager {
     public func resetAnisetteState() {
         SigningBackendRegistry.shared.current.resetAnisetteState()
         AppleAuthService.shared.logout()
+        isLoggedInApple = false
+        UserDefaults.standard.set(false, forKey: isLoggedInAppleKey)
+        Task {
+            await OnDeviceAnisetteProvider.shared.resetIdentity()
+        }
         alertMessage = "已彻底重置本地 adi.pb、设备身份、会话缓存与 Keychain 状态，可重新尝试认证。"
         showingAlert = true
     }

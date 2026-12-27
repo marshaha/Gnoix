@@ -23,6 +23,11 @@ struct ContentView: View {
     @ObservedObject private var languageManager = LanguageManager.shared
     @State private var hasCheckedUpdateOnLaunch: Bool = false
     @State private var hasCheckedPluginUpdateOnLaunch: Bool = false
+    @State private var hasShownMinimuxerPluginPrompt: Bool = false
+    @State private var showingMinimuxerPluginPrompt: Bool = false
+    @State private var showingMinimuxerPluginResult: Bool = false
+    @State private var minimuxerPluginResultMessage: String = ""
+    @ObservedObject private var minimuxerInstaller = MinimuxerPluginInstaller.shared
     @State private var hasAppliedInitialLaunchTab: Bool = false
     @State private var showingMigrationImportPrompt: Bool = false
     @State private var detectedMigrationBackupURL: URL?
@@ -31,14 +36,13 @@ struct ContentView: View {
     @State private var isTabBarAutoHidden: Bool = false
     @State private var customWebAutoHideTimer: Timer? = nil
     @State private var hasActiveMusicTrack: Bool = false
-    /// 从底部栏溢出、临时以全屏方式打开的模块（兼容兜底）
-    @State private var overflowPresentedPage: AppLaunchPage?
     /// 第一个圆形软件图标文件夹弹窗开关
     @State private var showingPluginFolder: Bool = false
     /// 文件夹内当前正在展示的插件页（选中后直接替代第 1 个 Tab 的内容，效果与底部导航栏一致）
     @State private var activeFolderPage: AppLaunchPage? = nil
     /// 防止 UIKit 拦截与 SwiftUI Binding 在同一帧重复触发导致瞬间开关抵消
     @State private var lastFolderTabTapTime: TimeInterval = 0
+    @State private var widgetShowingProxyVPN: Bool = false
 
     private func handleCustomWebInteraction() {
         if isTabBarAutoHidden {
@@ -62,6 +66,14 @@ struct ContentView: View {
         }
     }
 
+    private func downloadAndImportMinimuxerPlugin() {
+        Task { @MainActor in
+            let result = await MinimuxerPluginInstaller.shared.downloadAndImport()
+            minimuxerPluginResultMessage = result.message
+            showingMinimuxerPluginResult = true
+        }
+    }
+
     init() {
         let initialTab = UserPreferencesManager.shared.effectiveLaunchPage
         _selectedTab = State(initialValue: initialTab == .customWeb ? .container : initialTab)
@@ -78,6 +90,10 @@ struct ContentView: View {
     /// 只有注册表里存在的 id 才会真正收到回调。
     private func dispatchModuleLifecycle(for tab: AppLaunchPage) {
         let newID = tab.rawValue
+        if newID == GnoixBuiltinModuleID.yingmu,
+           ModulePluginLoader.shared.isDeferredPluginPending(id: "tvbox-runtime") {
+            Task { _ = await ModulePluginLoader.shared.ensureDeferredPluginLoadedAsync(id: "tvbox-runtime") }
+        }
         if !lastActivatedModuleID.isEmpty, lastActivatedModuleID != newID {
             ModuleRegistry.shared.notifyDeactivated(id: lastActivatedModuleID)
         }
@@ -101,8 +117,15 @@ struct ContentView: View {
         Group {
             if let module = ModuleRegistry.shared.instance(for: moduleID) {
                 if loadedModuleIDs.contains(moduleID) || selectedTab == page || activeFolderPage == page {
-                    module.makeRootView(context: ShellModuleContextStore.shared.context(for: moduleID))
-                        .environmentObject(themeManager)
+                    if moduleID == GnoixBuiltinModuleID.yingmu {
+                        YingMuDeferredGateView {
+                            module.makeRootView(context: ShellModuleContextStore.shared.context(for: moduleID))
+                                .environmentObject(themeManager)
+                        }
+                    } else {
+                        module.makeRootView(context: ShellModuleContextStore.shared.context(for: moduleID))
+                            .environmentObject(themeManager)
+                    }
                 } else {
                     Color.clear
                 }
@@ -171,16 +194,33 @@ struct ContentView: View {
         } message: {
             Text(migrationImportResult ?? "")
         }
+        .alert("需要旧版系统安装组件", isPresented: $showingMinimuxerPluginPrompt) {
+            Button("下载并导入") {
+                downloadAndImportMinimuxerPlugin()
+            }
+            Button("稍后", role: .cancel) {}
+        } message: {
+            Text("检测到当前系统低于 iOS 17.4。该版本的桌面安装与描述文件续签需要 MinimuxerPlugin 组件，是否现在从官网下载并导入？")
+        }
+        .alert("MinimuxerPlugin", isPresented: $showingMinimuxerPluginResult) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(minimuxerPluginResultMessage)
+        }
         .onAppear {
             GnoixWriteContainerBootLog("ContentView.onAppear 开始")
+            GnoixWidgetSnapshotPublisher.shared.start()
+            // 容器 Tab 使用 Gnoix 既有界面与自签/设置链路；
+            // 官方 LiveContainer 容器模块保留在内置桥接层（证书 / 启动 / 多任务均统一转交 Gnoix 管理）。
+            LCContainerHostAdapter.shared.configureIfNeeded()
 
             // 模块装配：外壳在此认识一次具体模块，其余位置一律走注册表
             // 模块请求搜索/历史时，转发给对应模块自有的弹层
             ShellModuleRouter.shared.onSearch = {
-                ModuleRegistry.shared.surface(for: GnoixBuiltinModuleID.video)?.openSearch()
+                ModuleRegistry.shared.surface(for: GnoixBuiltinModuleID.yingmu)?.openSearch()
             }
             ShellModuleRouter.shared.onHistory = {
-                ModuleRegistry.shared.surface(for: GnoixBuiltinModuleID.video)?.openHistory()
+                ModuleRegistry.shared.surface(for: GnoixBuiltinModuleID.yingmu)?.openHistory()
             }
             // 宿主 ID 迁移：必须完全异步探测。App Group / 目录枚举在部分 iOS 17 版本上
             // 可能长时间阻塞，绝不能占用宿主首帧，否则会表现为「卡在启动画面」。
@@ -212,6 +252,12 @@ struct ContentView: View {
                 markCurrentTabLoadedIfNeeded(selectedTab)
             }
             updateCurrentCustomPageName()
+
+            // 冷启动时分享扩展可能在 ContentView 出现前就设置了待安装 IPA；
+            // 主动切到容器页，确保安装目标选择弹窗不会因为错过一次性通知而不显示。
+            if autoSignManager.showingInstallTargetPicker || autoSignManager.showingURLInstallTargetPicker {
+                switchToContainerForPendingInstall()
+            }
             
             // 启动 2 秒后后台静默检查最新版本 (应用打开后仅执行一次，避免频繁请求)
             if updateService.isAutoCheckEnabled && !hasCheckedUpdateOnLaunch {
@@ -227,6 +273,15 @@ struct ContentView: View {
                 Task {
                     try? await Task.sleep(nanoseconds: 3_000_000_000)
                     await PluginUpdateService.shared.checkAllInstalledPlugins(force: false)
+                }
+            }
+            // iOS 17.4 以下：启动后检查旧版 Minimuxer 插件并提示按需下载
+            if MinimuxerPluginInstaller.needsPlugin && !hasShownMinimuxerPluginPrompt {
+                hasShownMinimuxerPluginPrompt = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                    if MinimuxerPluginInstaller.needsPlugin {
+                        showingMinimuxerPluginPrompt = true
+                    }
                 }
             }
             GnoixWriteContainerBootLog("ContentView.onAppear 完成")
@@ -299,19 +354,56 @@ struct ContentView: View {
                 resetCustomWebAutoHideTimer()
             }
         }
-        .fullScreenCover(item: $overflowPresentedPage) { page in
-            OverflowModuleView(page: page,
-                               title: tabDisplayTitle(for: page),
-                               content: AnyView(tabViewBody(for: page)))
-                .environmentObject(themeManager)
-                .environmentObject(preferencesManager)
-        }
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("SwitchToContainerTab"))) { _ in
-            if preferencesManager.isTabHidden(.container) {
-                preferencesManager.setTabHidden(false, for: .container)
+            switchToContainerForPendingInstall()
+        }
+        .onChange(of: autoSignManager.showingInstallTargetPicker) { showing in
+            if showing { switchToContainerForPendingInstall() }
+        }
+        .onChange(of: autoSignManager.showingURLInstallTargetPicker) { showing in
+            if showing { switchToContainerForPendingInstall() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("SwitchToSettingsTab"))) { _ in
+            if preferencesManager.isTabHidden(.settings) {
+                preferencesManager.setTabHidden(false, for: .settings)
             }
             withAnimation(.easeInOut(duration: 0.25)) {
-                openPage(.container)
+                openPage(.settings)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("SwitchToMusicTab"))) { _ in
+            if preferencesManager.isTabHidden(.music) {
+                preferencesManager.setTabHidden(false, for: .music)
+            }
+            withAnimation(.easeInOut(duration: 0.25)) {
+                openPage(.music)
+            }
+        }
+        // #28：从锁屏/灵动岛 Now Playing 点击回到宿主时，直接进入音乐页并展开全屏播放器。
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 220_000_000)
+                guard let nowPlaying = ModuleRegistry.shared.nowPlaying, nowPlaying.hasTrack else { return }
+                let provider = nowPlaying as? GnoixMusicWidgetProviding
+                if let state = provider?.widgetMusicState, state.hasTrack, !state.isPlaying { return }
+                if preferencesManager.isTabHidden(.music) {
+                    preferencesManager.setTabHidden(false, for: .music)
+                }
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    openPage(.music)
+                }
+                if let provider {
+                    try? await Task.sleep(nanoseconds: 120_000_000)
+                    provider.widgetPresentFullPlayer()
+                }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("GnoixOpenWidgetProxyVPN"))) { _ in
+            widgetShowingProxyVPN = true
+        }
+        .sheet(isPresented: $widgetShowingProxyVPN) {
+            NavigationStack {
+                ProxyHomeView(showsCloseButton: true)
             }
         }
     }
@@ -384,7 +476,6 @@ struct ContentView: View {
         let items = buildFolderMenuItems()
         guard !items.isEmpty else { return }
 
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
         switch ShellTabLayout.PluginFolderPresentationStyle.current {
         case .nativeMenu:
             DispatchQueue.main.async {
@@ -404,7 +495,7 @@ struct ContentView: View {
     }
 
     private func buildFolderMenuItems() -> [ShellTabLayout.FolderMenuItem] {
-        let isCustomCert = autoSignManager.hasCustomCertificate
+        let isCustomCert = autoSignManager.isAdHocDirectSignMode
         let currentActive = ShellTabLayout.isFolderPage(selectedTab) ? (activeFolderPage ?? overflowTabs.first) : nil
         return overflowTabs.map { page in
             let isSelected = (currentActive == page)
@@ -458,6 +549,7 @@ struct ContentView: View {
             ? (activeFolderPage ?? overflowTabs.first ?? page)
             : page
         tabViewBody(for: resolvedPage)
+            .gnoixSoftTopScrollEdge()
             .id(resolvedPage.rawValue)
             .safeAreaInset(edge: .bottom) {
                 if hasActiveMusicTrack && !isCustomWebFullscreen && !isTabBarAutoHidden && resolvedPage != .customWeb {
@@ -514,13 +606,15 @@ struct ContentView: View {
 
     @ViewBuilder
     private func tabLabelView(for page: AppLaunchPage) -> some View {
-        let isCustomCert = autoSignManager.hasCustomCertificate
+        let isCustomCert = autoSignManager.isAdHocDirectSignMode
         let isSelected = (selectedTab == page)
         if ShellTabLayout.isFolderPage(page) {
+            let accent = UIColor(themeManager.getAccentColor())
+            let themeKey = themeManager.isDarkMode() ? "dark" : "light"
             Label {
-                Text("Gnoix")
+                Text(LocalizedStringKey(tabDisplayTitle(for: page)))
             } icon: {
-                if let iconImage = GnoixCircularAppIconCache.tabBarIcon(isSelected: isSelected) {
+                if let iconImage = GnoixCircularAppIconCache.tabBarIcon(isSelected: isSelected, accentColor: accent, themeKey: themeKey) {
                     Image(uiImage: iconImage)
                         .renderingMode(.original)
                 } else {
@@ -542,11 +636,15 @@ struct ContentView: View {
 
     private func tabDisplayTitle(for page: AppLaunchPage) -> String {
         if ShellTabLayout.isFolderPage(page) {
+            let active = activeFolderPage ?? overflowTabs.first
+            if let active, !ShellTabLayout.isFolderPage(active) {
+                return tabDisplayTitle(for: active)
+            }
             return "Gnoix"
         }
         switch page {
         case .container:
-            return autoSignManager.hasCustomCertificate ? "自签" : "容器"
+            return autoSignManager.isAdHocDirectSignMode ? "自签" : "容器"
         case .customWeb:
             return getCurrentCustomPageName()
         default:
@@ -578,6 +676,16 @@ struct ContentView: View {
         ensureFolderDefaultPage()
         if barTabs.contains(selectedTab) { return }
         selectedTab = barTabs.first(where: { !ShellTabLayout.isFolderPage($0) }) ?? barTabs.first ?? .settings
+    }
+
+    /// 切到容器页并确保容器 Tab 可见，用于外部打开 IPA 后展示安装目标选择器
+    private func switchToContainerForPendingInstall() {
+        if preferencesManager.isTabHidden(.container) {
+            preferencesManager.setTabHidden(false, for: .container)
+        }
+        withAnimation(.easeInOut(duration: 0.25)) {
+            openPage(.container)
+        }
     }
 
     /// 统一的页面跳转：底部栏直接切；溢出模块切入第 1 个文件夹槽位直接展示（和点击导航栏完全一致）
@@ -627,6 +735,10 @@ struct ContentView: View {
         case .customWeb where hasCustomPages:
             hasLoadedCustomPage = true
         default:
+            if tab.rawValue == GnoixBuiltinModuleID.yingmu,
+               ModulePluginLoader.shared.isDeferredPluginPending(id: "tvbox-runtime") {
+                Task { _ = await ModulePluginLoader.shared.ensureDeferredPluginLoadedAsync(id: "tvbox-runtime") }
+            }
             // 任何由注册表提供内容的页面（video / novel / music / 任意插件模块）
             // 都要标记为已加载，否则 moduleRootView 会渲染成空白。
             // 这里无需判断模块是否存在——moduleRootView 会用 instance(for:) 自行兜底。
@@ -704,8 +816,9 @@ private enum GnoixCircularAppIconCache {
         return UIImage(named: "AppIcon60x60") ?? UIImage(named: "AppIcon")
     }
 
-    static func tabBarIcon(isSelected: Bool) -> UIImage? {
-        let key = UIApplication.shared.alternateIconName ?? "__primary__"
+    static func tabBarIcon(isSelected: Bool, accentColor: UIColor = .systemBlue, themeKey: String = "light") -> UIImage? {
+        let iconName = UIApplication.shared.alternateIconName ?? "__primary__"
+        let key = "\(iconName)|\(themeKey)"
         if cachedKey != key {
             cachedKey = key
             cachedNormal = nil
@@ -728,7 +841,7 @@ private enum GnoixCircularAppIconCache {
             ctx.cgContext.restoreGState()
 
             let strokeColor = isSelected
-                ? UIColor.systemBlue.withAlphaComponent(0.92)
+                ? accentColor.withAlphaComponent(0.92)
                 : UIColor.label.withAlphaComponent(0.18)
             strokeColor.setStroke()
             path.lineWidth = isSelected ? 1.5 : 0.75
@@ -751,7 +864,9 @@ private struct PluginFolderNativeSheetView: View {
     let items: [ShellTabLayout.FolderMenuItem]
     let onSelectPage: (AppLaunchPage) -> Void
 
-    private let columns = Array(repeating: GridItem(.flexible(), spacing: 12), count: 4)
+    private let columns = [
+        GridItem(.adaptive(minimum: 74, maximum: 96), spacing: 12)
+    ]
 
     private var sheetHeight: CGFloat {
         let rows = max(Int(ceil(Double(items.count) / 4.0)), 1)
@@ -796,7 +911,7 @@ private struct PluginFolderNativeSheetView: View {
             .padding(.top, 26)
             .padding(.bottom, 18)
         }
-        .presentationDetents([.height(sheetHeight), .medium])
+        .presentationDetents([.height(sheetHeight), .medium, .large])
         .presentationDragIndicator(.visible)
     }
 }
@@ -846,32 +961,40 @@ struct PluginFolderNativePopoverView: View {
     }
 }
 
-// MARK: - 溢出模块全屏承载（底部栏之外的模块临时打开）
-
-private struct OverflowModuleView: View {
-    let page: AppLaunchPage
-    let title: String
-    let content: AnyView
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        NavigationStack {
-            content
-                .navigationTitle(title)
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .navigationBarTrailing) {
-                        Button("完成") { dismiss() }
-                    }
-                }
-        }
-    }
-}
-
 #Preview {
     ContentView()
         .environmentObject(ThemeManager())
         .environmentObject(UserPreferencesManager())
+}
+
+
+// MARK: - 影幕延迟运行时加载门控（独立观察 loader，不污染根 ContentView 重绘）
+
+private struct YingMuDeferredGateView<Content: View>: View {
+    @ObservedObject private var loader = ModulePluginLoader.shared
+    let content: () -> Content
+
+    init(@ViewBuilder content: @escaping () -> Content) {
+        self.content = content
+    }
+
+    var body: some View {
+        if loader.isDeferredPluginPending(id: "tvbox-runtime") {
+            VStack(spacing: 12) {
+                ProgressView()
+                Text("正在准备影核运行时…")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundColor(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(uiColor: .systemBackground))
+            .task {
+                _ = await loader.ensureDeferredPluginLoadedAsync(id: "tvbox-runtime")
+            }
+        } else {
+            content()
+        }
+    }
 }
 
 

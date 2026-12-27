@@ -4,7 +4,6 @@ import SwiftUI
 struct TwoFactorSheetView: View {
     @ObservedObject var manager: AutoSignManager
     @FocusState private var isFocused: Bool
-    @State private var isSubmitting: Bool = false
     
     var body: some View {
         NavigationStack {
@@ -30,7 +29,7 @@ struct TwoFactorSheetView: View {
                     .padding(.horizontal, 36)
                 
                 VStack(spacing: 5) {
-                    if manager.statusMessage.contains("过期") || manager.statusMessage.contains("失效") || manager.statusMessage.contains("不正确") || manager.statusMessage.contains("重新获取") {
+                    if manager.statusMessage.contains("过期") || manager.statusMessage.contains("失效") || manager.statusMessage.contains("不正确") || manager.statusMessage.contains("重新获取") || manager.statusMessage.contains("短信发送失败") {
                         Text(manager.statusMessage)
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundColor(.orange)
@@ -56,7 +55,7 @@ struct TwoFactorSheetView: View {
                         } else if filtered != newValue {
                             manager.twoFactorCode = filtered
                         }
-                        if filtered.count == 6 && !isSubmitting {
+                        if filtered.count == 6 && !manager.isProcessing {
                             submitCode()
                         }
                     }
@@ -76,7 +75,7 @@ struct TwoFactorSheetView: View {
                         .foregroundColor(manager.twoFactorMethod == "trusteddevice" ? .accentColor : .secondary)
                         .cornerRadius(9)
                     }
-                    .disabled(manager.isSendingTwoFactorCode || isSubmitting)
+                    .disabled(manager.isSendingTwoFactorCode || manager.isProcessing || !manager.twoFactorSMSAllowsTrustedDevice)
 
                     if manager.twoFactorTrustedPhones.count > 1 {
                         Menu {
@@ -97,7 +96,7 @@ struct TwoFactorSheetView: View {
                             .foregroundColor(manager.twoFactorMethod == "sms" ? .accentColor : .secondary)
                             .cornerRadius(9)
                         }
-                        .disabled(manager.isSendingTwoFactorCode || isSubmitting)
+                        .disabled(manager.isSendingTwoFactorCode || manager.isProcessing)
                     } else {
                         Button {
                             manager.requestTwoFactorSMS()
@@ -113,7 +112,7 @@ struct TwoFactorSheetView: View {
                             .foregroundColor(manager.twoFactorMethod == "sms" ? .accentColor : .secondary)
                             .cornerRadius(9)
                         }
-                        .disabled(manager.isSendingTwoFactorCode || isSubmitting)
+                        .disabled(manager.isSendingTwoFactorCode || manager.isProcessing)
                     }
                 }
 
@@ -131,7 +130,7 @@ struct TwoFactorSheetView: View {
                 }
                 
                 ToolbarItem(placement: .confirmationAction) {
-                    if isSubmitting {
+                    if manager.isProcessing {
                         ProgressView().scaleEffect(0.8)
                     } else {
                         Button("确定") {
@@ -149,11 +148,36 @@ struct TwoFactorSheetView: View {
                 isFocused = true
             }
         }
+        .confirmationDialog(
+            manager.twoFactorSMSRecoveryMessage.isEmpty ? "短信发送失败" : manager.twoFactorSMSRecoveryMessage,
+            isPresented: $manager.showingTwoFactorSMSRecovery,
+            titleVisibility: .visible
+        ) {
+            smsRecoveryActions
+        }
+    }
+
+    @ViewBuilder
+    private var smsRecoveryActions: some View {
+        if manager.twoFactorSMSAttemptsRemaining > 0 {
+            ForEach(manager.twoFactorTrustedPhones, id: \.id) { phone in
+                Button("重试 \(phone.display)") {
+                    manager.retryTwoFactorSMSAfterRecovery(phoneID: phone.id)
+                }
+            }
+        }
+        if manager.twoFactorSMSAllowsTrustedDevice {
+            Button("改用受信任设备验证") {
+                manager.switchToTrustedDeviceAfterSMSFailure()
+            }
+        }
+        Button("取消", role: .cancel) {
+            manager.cancelTwoFactorSMSRecovery()
+        }
     }
     
     private func submitCode() {
-        guard manager.twoFactorCode.count >= 6, !isSubmitting else { return }
-        isSubmitting = true
+        guard manager.twoFactorCode.count >= 6, !manager.isProcessing else { return }
         isFocused = false
         manager.submitTwoFactorCode()
     }
@@ -170,6 +194,8 @@ final class HealthCheckViewModel: ObservableObject {
     @Published var vpnVerified: Bool = false
     /// 命中的通道类型（决定指示点颜色与文案），nil 表示尚未检测
     @Published var probeKind: LoopbackVPNManager.ChannelKind? = nil
+    /// RemotePairing-only 配对但缺少本地回环 VPN：用橙色提示需补齐回环
+    @Published var needsLoopback: Bool = false
     @Published var recentLogs: String = ""
     
     func runCheck() {
@@ -178,6 +204,7 @@ final class HealthCheckViewModel: ObservableObject {
         // 把断网瞬间那一次性的握手窗口挤掉。
         if AutoSignManager.shared.isProcessing {
             self.probeKind = nil
+            self.needsLoopback = false
             self.vpnSuccess = false
             self.vpnVerified = false
             self.vpnStatusText = "安装/续签进行中，已暂停通道探测"
@@ -185,21 +212,77 @@ final class HealthCheckViewModel: ObservableObject {
             return
         }
         isTesting = true
+        needsLoopback = false
         vpnStatusText = "正在检测本地与局域网通道..."
         vpnHintText = ""
         recentLogs = "当前已切换为纯开源 IDevice.framework 原生通道，详细通信日志请前往「设置 → 系统日志」查看。"
+
+        let pairingSnapshot = AutoSignManager.shared.pairingFile
+        let pairingRejected = AutoSignManager.shared.pairingCredentialRejected
         
         DispatchQueue.global(qos: .userInitiated).async {
             // 用户主动触发，才允许发起真实 TCP 探测（含本机 IP 自连候选）
             let probe = LoopbackVPNManager.shared.probeChannel(includeSelfCandidates: true)
+            // 按当前配对文件协议做通道判定：RemotePairing-only 不把免 VPN 62078 直连算作就绪
+            let assessment = LoopbackVPNManager.shared.assessInstallChannel(for: pairingSnapshot)
             
             DispatchQueue.main.async {
                 self.isTesting = false
-                self.probeKind = probe.kind
-                self.vpnSuccess = probe.isReady
-                self.vpnVerified = probe.verified
-                self.vpnStatusText = Self.statusText(for: probe)
-                self.vpnHintText = Self.hintText(for: probe)
+                LoopbackVPNManager.shared.recordProbeResult(probe)
+                LoopbackVPNManager.shared.applyPairingShield(
+                    assessment: assessment,
+                    pairing: pairingSnapshot,
+                    rejected: pairingRejected
+                )
+                if let pairing = pairingSnapshot, pairing.hasValidCredentials {
+                    if pairingRejected {
+                        self.probeKind = .none
+                        self.needsLoopback = false
+                        self.vpnSuccess = false
+                        self.vpnVerified = false
+                        self.vpnStatusText = "配对凭证已失效"
+                        self.vpnHintText = "请重新导入或重新配对当前设备的配对文件。"
+                    } else if assessment.ready {
+                        let isDirect = assessment.label.contains("免 VPN")
+                        self.probeKind = isDirect ? .directMapped : .loopbackVPN
+                        self.needsLoopback = false
+                        self.vpnSuccess = true
+                        self.vpnVerified = true
+                        if isDirect {
+                            self.vpnStatusText = "免 VPN 直连已就绪"
+                            self.vpnHintText = "Lockdown 62078 通道已通过真实握手。"
+                        } else if pairing.hasRemotePairingCredentials && !pairing.hasLockdownCredentials {
+                            self.vpnStatusText = "回环 VPN 已就绪"
+                            self.vpnHintText = "RemotePairing RSD 已通过 10.7.0.1 回环握手。"
+                        } else {
+                            self.vpnStatusText = "回环 VPN 已就绪"
+                            self.vpnHintText = "本机通道已通过 10.7.0.1 回环握手。"
+                        }
+                    } else {
+                        let remoteOnly = pairing.hasRemotePairingCredentials && !pairing.hasLockdownCredentials
+                        self.probeKind = .none
+                        self.needsLoopback = remoteOnly
+                        self.vpnSuccess = false
+                        self.vpnVerified = false
+                        if remoteOnly {
+                            self.vpnStatusText = "需要本地回环 VPN"
+                            self.vpnHintText = "RemotePairing 模式必须开启本地回环 VPN；或导入 GnoixPair Lockdown 配对文件自动合并后走 Wi‑Fi 免 VPN 直连。"
+                        } else {
+                            self.vpnStatusText = "通道未就绪"
+                            self.vpnHintText = "连接 Wi‑Fi/热点可免 VPN 直连；纯蜂窝请开启本地回环 VPN。"
+                        }
+                    }
+                } else {
+                    let isInvalidFile = pairingSnapshot != nil
+                    self.probeKind = .none
+                    self.needsLoopback = false
+                    self.vpnSuccess = false
+                    self.vpnVerified = false
+                    self.vpnStatusText = isInvalidFile ? "配对文件无效" : "未导入配对文件"
+                    self.vpnHintText = isInvalidFile
+                        ? "配对文件缺少有效密钥材料，请重新导入。"
+                        : "Lockdown 凭证支持 Wi‑Fi 免 VPN 直连；RemotePairing 凭证需本地回环 VPN。"
+                }
             }
         }
     }
@@ -207,6 +290,8 @@ final class HealthCheckViewModel: ObservableObject {
     /// 状态文案必须如实反映探测结果，禁止在失败时回落成"已就绪"
     private static func statusText(for probe: LoopbackVPNManager.ChannelProbe) -> String {
         switch probe.kind {
+        case .directMapped:
+            return "免 VPN 直连就绪 · \(probe.endpoint)"
         case .none:
             return "未就绪：10.7.0.1 不可达，且无本机自连"
         case .loopbackVPN, .routerReflect, .selfLAN, .selfLoopback:
@@ -217,11 +302,11 @@ final class HealthCheckViewModel: ObservableObject {
     }
     
     private static func hintText(for probe: LoopbackVPNManager.ChannelProbe) -> String {
+        if probe.kind == .directMapped {
+            return "已自动启用免 VPN 本机直连，无需开启回环 VPN。"
+        }
         if probe.kind == .none {
-            if !CellularNetworkChecker.shared.isWiFi {
-                return "需要连接 Wi-Fi：蜂窝网络下本机开发服务不监听。"
-            }
-            return "有软路由 → 检查 10.7.0.1 反射规则是否生效；没有 → 开启 LocalDevVPN 后重试。"
+            return "连 Wi-Fi 或蜂窝下开个人热点即可免 VPN 直连；纯蜂窝不开热点时请开启 10.7.0.1 回环 VPN。"
         }
         if !probe.verified {
             return "回环 VPN 接口已建立，但 10.7.0.1 未响应：请断开重连 VPN，或确认代理软件放行 10.7.0.1。"
@@ -239,149 +324,76 @@ final class HealthCheckViewModel: ObservableObject {
 struct HealthCheckSheetView: View {
     @Environment(\.presentationMode) var presentationMode
     @ObservedObject var manager = AutoSignManager.shared
+    @ObservedObject private var ddiManager = GnoixDeveloperDiskImageManager.shared
+    @ObservedObject private var network = CellularNetworkChecker.shared
     @StateObject private var viewModel = HealthCheckViewModel()
-    
-    /// 指示点颜色：灰=未检测，绿=标准回环已验证，蓝=非标准自连，橙=接口在但未握手，红=未就绪
-    private var channelIndicatorColor: Color {
-        guard let kind = viewModel.probeKind else { return .secondary }
-        switch kind {
-        case .none:
-            return .red
-        case .loopbackVPN, .routerReflect:
-            return viewModel.vpnVerified ? .green : .orange
-        case .selfLAN, .selfLoopback:
-            return .blue
+
+    private var statusColor: Color {
+        if viewModel.isTesting { return .accentColor }
+        if viewModel.needsLoopback { return .orange }
+        if viewModel.probeKind == nil && !viewModel.vpnSuccess { return .secondary }
+        return viewModel.vpnSuccess ? .green : .red
+    }
+
+    private var statusIconName: String {
+        if viewModel.isTesting { return "arrow.triangle.2.circlepath" }
+        if viewModel.needsLoopback { return "exclamationmark.triangle.fill" }
+        if viewModel.vpnSuccess { return "checkmark.circle.fill" }
+        if viewModel.probeKind == nil { return "circle.dashed" }
+        return "xmark.circle.fill"
+    }
+
+    private var statusBadgeText: String {
+        if viewModel.isTesting { return "检测中" }
+        if viewModel.needsLoopback { return "需回环 VPN" }
+        if viewModel.vpnSuccess { return "已就绪" }
+        if viewModel.probeKind == nil { return "待检测" }
+        return "未就绪"
+    }
+
+    private var pairingMode: LoopbackVPNManager.PairingChannelMode {
+        LoopbackVPNManager.pairingChannelMode(manager.pairingFile)
+    }
+
+    private var pairingModeTitle: String {
+        if manager.pairingCredentialRejected { return "已失效" }
+        switch pairingMode {
+        case .dual: return "双协议"
+        case .lockdownOnly: return "Lockdown"
+        case .remoteOnly: return "RemotePairing"
+        case .none: return "未导入"
         }
     }
-    
+
+    private var pairingModeColor: Color {
+        if manager.pairingCredentialRejected { return .red }
+        switch pairingMode {
+        case .dual: return .purple
+        case .lockdownOnly: return .blue
+        case .remoteOnly: return .teal
+        case .none: return .orange
+        }
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(spacing: 16) {
-                    VStack(spacing: 0) {
-                        // 1. 本地直连/局域网通道
-                        HStack(spacing: 12) {
-                            Circle()
-                                .fill(channelIndicatorColor)
-                                .frame(width: 8, height: 8)
-                            
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("本地直连与局域网通道")
-                                    .font(.system(size: 15, weight: .medium))
-                                Text(viewModel.vpnStatusText)
-                                    .font(.system(size: 13))
-                                    .foregroundColor(viewModel.probeKind == nil
-                                                     ? .secondary
-                                                     : (viewModel.vpnSuccess ? .primary : .red))
-                                if let kind = viewModel.probeKind, kind != .none {
-                                    Text(kind.rawValue)
-                                        .font(.system(size: 12))
-                                        .foregroundColor(.secondary)
-                                }
-                                if !viewModel.vpnHintText.isEmpty {
-                                    Text(viewModel.vpnHintText)
-                                        .font(.system(size: 12))
-                                        .foregroundColor(.secondary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                            }
-                            
-                            Spacer()
-                            
-                            if viewModel.isTesting {
-                                ProgressView().scaleEffect(0.8)
-                            } else {
-                                Button(action: { viewModel.runCheck() }) {
-                                    Text("检测")
-                                        .font(.system(size: 13, weight: .medium))
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 5)
-                                        .background(Color(UIColor.tertiarySystemFill))
-                                        .foregroundColor(.primary)
-                                        .cornerRadius(8)
-                                }
-                            }
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 13)
-                        
-                        Divider().padding(.leading, 16)
-                        
-                        // 2. 配对凭证
-                        HStack(spacing: 12) {
-                            Circle()
-                                .fill(manager.pairingFile != nil ? Color.green : Color.orange)
-                                .frame(width: 8, height: 8)
-                            
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("配对凭证")
-                                    .font(.system(size: 15, weight: .medium))
-                                if let p = manager.pairingFile {
-                                    Text(p.udid)
-                                        .font(.system(size: 12, design: .monospaced))
-                                        .foregroundColor(.secondary)
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                } else {
-                                    Text("未导入")
-                                        .font(.system(size: 13))
-                                        .foregroundColor(.orange)
-                                }
-                            }
-                            
-                            Spacer()
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 13)
-                        
-                        Divider().padding(.leading, 16)
-                        
-                        // 3. 网络环境
-                        HStack(spacing: 12) {
-                            Circle()
-                                .fill(CellularNetworkChecker.shared.isConnected ? Color.green : Color.secondary)
-                                .frame(width: 8, height: 8)
-                            
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("网络环境")
-                                    .font(.system(size: 15, weight: .medium))
-                                Text(CellularNetworkChecker.shared.isWiFi ? "Wi-Fi 局域网" : (CellularNetworkChecker.shared.isCellularOnly ? "蜂窝网络 (免Wi-Fi通道已就绪)" : "网络已连接"))
-                                    .font(.system(size: 13))
-                                    .foregroundColor(.secondary)
-                            }
-                            
-                            Spacer()
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 13)
-                    }
-                    .background(Color(UIColor.secondarySystemGroupedBackground))
-                    .cornerRadius(14)
-                    
-                    if !viewModel.recentLogs.isEmpty {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("日志")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundColor(.secondary)
-                                .padding(.horizontal, 4)
-                            
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                Text(viewModel.recentLogs)
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundColor(.secondary)
-                            }
-                            .padding(12)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color(UIColor.secondarySystemGroupedBackground))
-                            .cornerRadius(12)
-                        }
-                    }
+                VStack(spacing: 14) {
+                    channelHeroCard
+                    pairingCard
+                    environmentCard
+                    rulesCard
+                    Text("通信诊断日志可在「设置 → 系统日志」查看")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.secondary)
+                        .padding(.top, 2)
                 }
                 .padding(.horizontal, 16)
-                .padding(.top, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 28)
             }
             .background(Color(UIColor.systemGroupedBackground).ignoresSafeArea())
-            .navigationTitle("通道体检")
+            .navigationTitle("本机通道")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
@@ -394,6 +406,254 @@ struct HealthCheckSheetView: View {
             .onAppear {
                 viewModel.runCheck()
             }
+        }
+    }
+
+    // MARK: - 当前通道
+
+    private var channelHeroCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .top, spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(statusColor.opacity(0.14))
+                        .frame(width: 44, height: 44)
+                    Image(systemName: statusIconName)
+                        .font(.system(size: 21, weight: .semibold))
+                        .foregroundColor(statusColor)
+                }
+
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 8) {
+                        Text("当前通道")
+                            .font(.system(size: 16, weight: .semibold))
+                        Text(statusBadgeText)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(statusColor)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(statusColor.opacity(0.12))
+                            .clipShape(Capsule())
+                    }
+                    Text(viewModel.vpnStatusText)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(viewModel.vpnSuccess ? .primary : statusColor)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+
+            if !viewModel.vpnHintText.isEmpty {
+                Text(viewModel.vpnHintText)
+                    .font(.system(size: 12.5))
+                    .foregroundColor(.secondary)
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(UIColor.tertiarySystemGroupedBackground))
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+            Button {
+                viewModel.runCheck()
+            } label: {
+                HStack(spacing: 6) {
+                    if viewModel.isTesting {
+                        ProgressView()
+                            .scaleEffect(0.75)
+                            .tint(.white)
+                        Text("检测中…")
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                        Text("重新检测")
+                    }
+                }
+                .font(.system(size: 13.5, weight: .semibold))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 11)
+                .background(Color.accentColor.opacity(viewModel.isTesting ? 0.55 : 1))
+                .foregroundColor(.white)
+                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+            }
+            .disabled(viewModel.isTesting)
+        }
+        .padding(16)
+        .background(Color(UIColor.secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    // MARK: - 配对凭证
+
+    private var pairingCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("配对凭证", systemImage: "key.fill")
+                    .font(.system(size: 14.5, weight: .semibold))
+                    .foregroundColor(.primary)
+                Spacer()
+                Text(pairingModeTitle)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(pairingModeColor)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(pairingModeColor.opacity(0.12))
+                    .clipShape(Capsule())
+            }
+
+            if let pairing = manager.pairingFile {
+                Text(pairing.udid)
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(UIColor.tertiarySystemGroupedBackground))
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                Text(pairing.channelSupportSummary)
+                    .font(.system(size: 12.5))
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if manager.pairingCredentialRejected {
+                    Label("凭证已失效，请重新导入或重新配对", systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundColor(.red)
+                }
+            } else {
+                Text("未导入配对文件")
+                    .font(.system(size: 13))
+                    .foregroundColor(.orange)
+            }
+        }
+        .padding(16)
+        .background(Color(UIColor.secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    // MARK: - 设备环境
+
+    private var environmentCard: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(Color.blue.opacity(0.12))
+                        .frame(width: 34, height: 34)
+                    Image(systemName: network.isWiFi ? "wifi" : "antenna.radiowaves.left.and.right")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(.blue)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("网络环境")
+                        .font(.system(size: 14, weight: .medium))
+                    Text(network.isWiFi ? "Wi‑Fi 局域网" : (network.isCellularOnly ? "蜂窝网络" : "网络已连接"))
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+
+            Divider().padding(.leading, 60)
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 12) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill((ddiManager.isMounted ? Color.green : (ddiManager.isFailed ? Color.red : Color.purple)).opacity(0.12))
+                            .frame(width: 34, height: 34)
+                        Image(systemName: "memorychip.fill")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(ddiManager.isMounted ? .green : (ddiManager.isFailed ? .red : .purple))
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("JIT 开发者镜像")
+                            .font(.system(size: 14, weight: .medium))
+                        Text(ddiManager.statusText)
+                            .font(.system(size: 12))
+                            .foregroundColor(ddiManager.isMounted ? .green : (ddiManager.isFailed ? .orange : .secondary))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer()
+                    if ddiManager.isBusy {
+                        ProgressView().scaleEffect(0.8)
+                    } else if ddiManager.isMounted {
+                        Button("重检") {
+                            Task { _ = await ddiManager.refreshStatus() }
+                        }
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color(UIColor.tertiarySystemFill))
+                        .foregroundColor(.primary)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    } else {
+                        Button("挂载") {
+                            Task {
+                                do { try await ddiManager.ensureMounted(force: true) } catch {}
+                            }
+                        }
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.purple.opacity(0.12))
+                        .foregroundColor(.purple)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                }
+                if ddiManager.isBusy {
+                    ProgressView(value: ddiManager.progress)
+                        .progressViewStyle(.linear)
+                        .tint(.purple)
+                } else if !ddiManager.isMounted, !ddiManager.hintText.isEmpty {
+                    Text(ddiManager.hintText)
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.leading, 46)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+        }
+        .background(Color(UIColor.secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    // MARK: - 通道规则
+
+    private var rulesCard: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            Text("通道规则")
+                .font(.system(size: 14.5, weight: .semibold))
+
+            ruleRow(icon: "bolt.fill", color: .blue, text: "Lockdown：Wi‑Fi/热点免 VPN 直连，回环可兜底")
+            ruleRow(icon: "infinity", color: .teal, text: "RemotePairing：必须开启本地回环 VPN")
+            ruleRow(icon: "square.stack.3d.up.fill", color: .purple, text: "双协议：任一可用通道即可")
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(UIColor.secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    private func ruleRow(icon: String, color: Color, text: String) -> some View {
+        HStack(alignment: .top, spacing: 9) {
+            Image(systemName: icon)
+                .font(.system(size: 11, weight: .bold))
+                .foregroundColor(color)
+                .frame(width: 18, height: 18)
+                .background(color.opacity(0.12))
+                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+            Text(text)
+                .font(.system(size: 12.5))
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }
@@ -657,6 +917,9 @@ struct EditUDIDSheetView: View {
                     
                     // MARK: - 3. 推荐方式：手机免电脑自建配对 (Hero Card)
                     recommendedHeroCard
+
+                    // MARK: - 3.5 安卓设备 OTG 免电脑生成 Lockdown 配对文件
+                    androidPairingCard
                     
                     // MARK: - 4. 备用方式：从电脑/外部文件导入
                     externalImportSection
@@ -698,8 +961,13 @@ struct EditUDIDSheetView: View {
             .sheet(isPresented: $showOnDevicePairing) {
                 OnDevicePairingSheetView { pairedUDID in
                     inputUDID = pairedUDID
-                    isSuccessMessage = true
-                    statusMessage = "手机配对成功"
+                    if let persistError = manager.pairingPersistenceError {
+                        isSuccessMessage = false
+                        statusMessage = "配对已生效，但持久化失败: \(persistError)"
+                    } else {
+                        isSuccessMessage = true
+                        statusMessage = "手机配对成功"
+                    }
                     UINotificationFeedbackGenerator().notificationOccurred(.success)
                 }
             }
@@ -732,7 +1000,12 @@ struct EditUDIDSheetView: View {
                 
                 Spacer()
             }
-            
+
+            Text(pairing.channelSupportSummary)
+                .font(.system(size: 11.5))
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
             Divider()
             
             // UDID 快速展示与复制
@@ -888,6 +1161,75 @@ struct EditUDIDSheetView: View {
         }
     }
     
+    /// 安卓设备配对：安卓手机 / 电视 / 投影仪通过 OTG 连接 iPhone，生成 Classic Lockdown 配对文件
+    private var androidPairingCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("安卓设备配对")
+                    .font(.system(size: 12.5, weight: .bold))
+                    .foregroundColor(.secondary)
+                Spacer()
+                Text("无需电脑 · 生成 Lockdown 文件")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+            }
+            .padding(.horizontal, 4)
+
+            Button {
+                UIApplication.shared.open(GnoixGitHubLinks.gnoixPairAndroidAPKURL)
+            } label: {
+                HStack(spacing: 12) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color.green.opacity(0.12))
+                            .frame(width: 42, height: 42)
+                        Image(systemName: "square.and.arrow.down.fill")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundColor(.green)
+                    }
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("下载安卓版 GnoixPair APK")
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .foregroundColor(.primary)
+                        Text("安卓手机 / 电视 / 投影仪 OTG 连接 iPhone，生成 Lockdown 配对文件后返回本页导入")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundColor(.green)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 13)
+                .background(Color(UIColor.secondarySystemGroupedBackground))
+                .cornerRadius(14)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14)
+                        .stroke(Color.green.opacity(0.16), lineWidth: 0.8)
+                )
+            }
+
+            HStack(spacing: 4) {
+                Text("电脑配对可使用 macOS / Windows 桌面版")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.secondary)
+                Button {
+                    UIApplication.shared.open(GnoixGitHubLinks.gnoixPairReleasesURL)
+                } label: {
+                    Text("GitHub Releases")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(.accentColor)
+                }
+            }
+            .padding(.horizontal, 4)
+        }
+    }
+
     /// 外部配对文件导入 (纯净系统文件 App 调用)
     private var externalImportSection: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -904,10 +1246,15 @@ struct EditUDIDSheetView: View {
             
             Button {
                 DocumentPickerHelper.pickPairingFile { pairing in
-                    manager.savePairingFile(pairing)
+                    let persisted = manager.savePairingFile(pairing)
                     inputUDID = pairing.udid
-                    isSuccessMessage = true
-                    statusMessage = "配对文件已导入"
+                    if persisted {
+                        isSuccessMessage = true
+                        statusMessage = "配对文件已导入"
+                    } else {
+                        isSuccessMessage = false
+                        statusMessage = "配对文件已生效，但持久化失败: \(manager.pairingPersistenceError ?? "Keychain 写入失败")"
+                    }
                     UINotificationFeedbackGenerator().notificationOccurred(.success)
                 } onError: { err in
                     isSuccessMessage = false
@@ -948,6 +1295,23 @@ struct EditUDIDSheetView: View {
                         .stroke(Color.primary.opacity(0.04), lineWidth: 0.5)
                 )
             }
+
+            HStack(spacing: 4) {
+                Text("免 VPN 直连需使用")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.secondary)
+                Button {
+                    UIApplication.shared.open(GnoixGitHubLinks.gnoixPairReleasesURL)
+                } label: {
+                    Text("GnoixPair 1.0.2+")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(.accentColor)
+                }
+                Text("导出配对文件")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.secondary)
+            }
+            .padding(.horizontal, 4)
         }
     }
     

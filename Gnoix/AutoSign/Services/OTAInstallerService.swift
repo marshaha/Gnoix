@@ -145,6 +145,14 @@ public final class OTAInstallerService: ObservableObject {
     private let serverQueue = DispatchQueue(label: "cn.oily.gnoix.ota.server", qos: .userInitiated, attributes: .concurrent)
     private var bgTaskId: UIBackgroundTaskIdentifier = .invalid
     private var keepAliveWorkItem: DispatchWorkItem?
+    // 宿主 OTA 覆盖更新：系统 appstored 可能使用多个 Range 请求而非一次性整包请求，
+    // 必须按区间去重累计已交付字节，覆盖完整 IPA 后才能安全退出旧进程完成覆盖安装。
+    private let deliveryLock = NSLock()
+    private var deliveredByteRanges: [(start: Int64, end: Int64)] = []
+    private var hostPackageTotalBytes: Int64 = 0
+    private var hostExitScheduled = false
+    /// 仅当本次 OTA 安装目标确实是当前运行的宿主 App 时才允许自动退出覆盖安装。
+    private var currentIsHostPackage = false
     
     private init() {
         self.isRootCATrusted = UserDefaults.standard.bool(forKey: "gnoix_root_ca_trusted")
@@ -784,7 +792,60 @@ public final class OTAInstallerService: ObservableObject {
     }
     
     // MARK: - 文件分块流式传输
-    
+
+    private static func isCurrentHostBundleID(_ bundleID: String) -> Bool {
+        let hostID = Bundle.main.bundleIdentifier ?? "cn.oily.gnoix"
+        return bundleID.caseInsensitiveCompare(hostID) == .orderedSame
+    }
+
+    private func finishPackageDelivery(rangeStart: Int64, length: Int64, isFullFile: Bool, connection: NWConnection) {
+        // 严格精确匹配当前运行的宿主 Bundle ID，避免按名称包含 gnoix 或前缀误判非宿主应用并退出宿主。
+        let isHost = self.currentIsHostPackage
+        if !isHost {
+            if isFullFile {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+                    InstallKeepAlive.shared.stop()
+                    self?.endBackgroundKeepAlive()
+                }
+            }
+            self.closeConnection(connection)
+            return
+        }
+
+        guard length > 0 else {
+            self.closeConnection(connection)
+            return
+        }
+        let end = rangeStart + length - 1
+        var shouldExit = false
+        deliveryLock.lock()
+        deliveredByteRanges.append((start: rangeStart, end: end))
+        let sorted = deliveredByteRanges.sorted { $0.start < $1.start }
+        var cursor: Int64 = 0
+        for interval in sorted {
+            if interval.start > cursor { break }
+            if interval.end >= cursor {
+                cursor = interval.end + 1
+            }
+        }
+        if hostPackageTotalBytes > 0 && cursor >= hostPackageTotalBytes && !hostExitScheduled {
+            hostExitScheduled = true
+            shouldExit = true
+        }
+        deliveryLock.unlock()
+        self.closeConnection(connection)
+
+        guard shouldExit else { return }
+        DispatchQueue.main.async {
+            AutoSignManager.shared.logSigning("✅ [OTA直装] 宿主 IPA 全部字节已完整交付给系统（含 Range 分片），1.5 秒后自动退出以完成覆盖更新...")
+        }
+        NSLog("[OTAInstaller] 🛑 宿主 IPA 全部字节已交付完成 (total=%lld)，延迟 1.5 秒执行 exit(0) 交由系统完成覆盖安装...", hostPackageTotalBytes)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            NSLog("[OTAInstaller] 🛑 宿主更新包已完整交付，执行 exit(0) 交由系统完成桌面覆盖更新")
+            exit(0)
+        }
+    }
+
     private func streamFileChunks(from offset: UInt64, length: Int64, fileHandle: FileHandle, connection: NWConnection, isFullFile: Bool) {
         var remaining = length
         let chunkSize = 256 * 1024
@@ -793,29 +854,7 @@ public final class OTAInstallerService: ObservableObject {
         func sendNext() {
             guard remaining > 0 else {
                 try? fileHandle.close()
-                if isFullFile {
-                    DispatchQueue.main.async {
-                        AutoSignManager.shared.logSigning("✅ [OTA直装] IPA 数据完整下发完毕")
-                    }
-                    let isHost = (self.currentBundleID == (Bundle.main.bundleIdentifier ?? "") || self.currentBundleID.hasPrefix("cn.oily.Gnoix") || self.currentAppName.lowercased().contains("gnoix"))
-                    if isHost {
-                        DispatchQueue.main.async {
-                            AutoSignManager.shared.logSigning("🛑 [OTA直装] 宿主安装包数据已 100% 完整交付给系统，1.5 秒后安全退出当前应用以释放沙盒文件锁...")
-                        }
-                        NSLog("[OTAInstaller] 🛑 宿主 IPA 数据已 100%% 完整交付给系统，延迟 1.5 秒安全退出 (exit 0)，释放沙盒供 installd 完成最终覆盖安装...")
-                        self.closeConnection(connection)
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                            NSLog("[OTAInstaller] 🛑 数据已完整下发，执行 exit(0) 交由系统完成桌面覆盖更新")
-                            exit(0)
-                        }
-                        return
-                    }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 30) {
-                        InstallKeepAlive.shared.stop()
-                        self.endBackgroundKeepAlive()
-                    }
-                }
-                self.closeConnection(connection)
+                self.finishPackageDelivery(rangeStart: Int64(offset), length: length, isFullFile: isFullFile, connection: connection)
                 return
             }
             
@@ -1053,7 +1092,13 @@ public final class OTAInstallerService: ObservableObject {
         self.currentPackagePath = ipaURL.path
         self.currentBundleID = bundleID
         self.currentAppName = appName
+        self.currentIsHostPackage = Self.isCurrentHostBundleID(bundleID)
         self.currentAppVersion = appVersion ?? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
+        deliveryLock.lock()
+        deliveredByteRanges.removeAll()
+        hostPackageTotalBytes = (try? FileManager.default.attributesOfItem(atPath: ipaURL.path)[.size] as? Int64) ?? 0
+        hostExitScheduled = false
+        deliveryLock.unlock()
         
         guard ensureServersRunning() else {
             return (false, "本地 OTA 传输服务启动失败")
@@ -1139,9 +1184,20 @@ public final class OTAInstallerService: ObservableObject {
         }
         
         NSLog("[OTAInstaller] 🚀 正在唤起系统 OTA 协议: %@", itmsURLString)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-            UIApplication.shared.open(itmsURL, options: [:]) { success in
-                NSLog("[OTAInstaller] itms-services 打开回调: %d", success)
+        let isHostOverwrite = bundleID.caseInsensitiveCompare(Bundle.main.bundleIdentifier ?? "") == .orderedSame
+        if isHostOverwrite && (BuiltInLoopbackVPNManager.shared.isEnabled || ProxyVPNManager.shared.isEnabled) {
+            Task { @MainActor in
+                _ = await BuiltInLoopbackVPNManager.shared.stopAndWaitUntilDisconnected()
+                _ = await ProxyVPNManager.shared.stopAndWaitUntilDisconnected()
+                UIApplication.shared.open(itmsURL, options: [:]) { success in
+                    NSLog("[OTAInstaller] itms-services 打开回调(已自动断开内置 VPN): %d", success)
+                }
+            }
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                UIApplication.shared.open(itmsURL, options: [:]) { success in
+                    NSLog("[OTAInstaller] itms-services 打开回调: %d", success)
+                }
             }
         }
         

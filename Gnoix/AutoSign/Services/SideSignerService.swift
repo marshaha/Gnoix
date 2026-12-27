@@ -218,7 +218,7 @@ public final class SideSignerService {
                 SecureStore.set(token, for: "gnoix_apple_session_token")
                 SecureStore.removeValue(for: "wftv_apple_session_token")
             }
-            UserDefaults.standard.set(token, forKey: "gnoix_apple_session_token")
+            // 第 2 批 hotd0g：session token 不再写 UD 明文（Keychain 单轨）
         }
         
         // 多字段容错提取 DSID (支持 adsid, dsid, ds_id, prs_id, personId 等多种可能命名)
@@ -237,8 +237,7 @@ public final class SideSignerService {
                 SecureStore.set(adsid, for: "gnoix_apple_dsid")
                 SecureStore.removeValue(for: "wftv_apple_dsid")
             }
-            UserDefaults.standard.set(adsid, forKey: "gnoix_apple_dsid")
-            NSLog("[SideSignerService] 🔄 成功将开发者 DSID (%@) 同步至 SecureStore 与 UserDefaults", adsid)
+            NSLog("[SideSignerService] 🔄 成功将开发者 DSID (%@) 同步至 SecureStore（Keychain 单轨）", adsid)
         }
         
         if let aid = json["apple_id"] as? String, !aid.isEmpty {
@@ -285,12 +284,9 @@ public final class SideSignerService {
                 let targetSession = targetDir.appendingPathComponent("developer_session.json")
                 try? data.write(to: targetSession)
             }
-            DispatchQueue.main.async {
-                AutoSignManager.shared.syncSibootRescueBundle()
-            }
-            // 冗余同步至 UserDefaults 保证跨沙盒环境绝对可读取
-            UserDefaults.standard.set(token, forKey: "gnoix_apple_session_token")
-            UserDefaults.standard.set(dsid, forKey: "gnoix_apple_dsid")
+            // 第 0/2 批 hotd0g：不再自动同步 SibootRescue，也不再向 UD 双写 session token / DSID 明文
+            UserDefaults.standard.removeObject(forKey: "gnoix_apple_session_token")
+            UserDefaults.standard.removeObject(forKey: "gnoix_apple_dsid")
             UserDefaults.standard.set(cleanID, forKey: "gnoix_apple_id")
         }
         syncSessionToSecureStore(appleID: cleanID)
@@ -481,7 +477,8 @@ public final class SideSignerService {
         pairingFile: PairingFile?,
         appName: String,
         keepExtensions: Bool = false,
-        allowedExtensionNames: Set<String>? = nil
+        allowedExtensionNames: Set<String>? = nil,
+        displayNameOverride: String? = nil
     ) async throws -> (signedAppURL: URL, signedIPAURL: URL) {
         guard SideFFI.isSideInstallerFFIAvailable else {
             throw SignerError.signingFailed("当前系统版本 (iOS < 18) 已自动使用原生 AppleAuthService + ZSign 签名通道")
@@ -502,12 +499,19 @@ public final class SideSignerService {
         let storagePath = storageDirectory.path
         let udid = pairingFile?.udid ?? ""
         
-        // 准备配对文件供签名内部绑定
+        // 准备配对文件供签名内部绑定（第 0 批 hotd0g：用后即删，离开作用域 defer 清理）
         var pairingFilePath: String = ""
+        var tempPairingURL: URL? = nil
         if let pf = pairingFile, let raw = pf.rawData {
-            let tempPfURL = FileManager.default.temporaryDirectory.appendingPathComponent("signing_pairing.plist")
-            try? raw.write(to: tempPfURL)
+            let tempPfURL = FileManager.default.temporaryDirectory.appendingPathComponent("signing_pairing_\(UUID().uuidString).plist")
+            try? raw.write(to: tempPfURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            tempPairingURL = tempPfURL
             pairingFilePath = tempPfURL.path
+        }
+        defer {
+            if let url = tempPairingURL {
+                try? FileManager.default.removeItem(at: url)
+            }
         }
         
         // 1. 预处理与净化待签 IPA：按 SideStore 官方标准规避 9401 冲突并优先复用已有配额 (<BundleID>.<TeamID>)
@@ -519,7 +523,8 @@ public final class SideSignerService {
             teamID: currentTeamID,
             existingAppIDs: existingIDs,
             keepExtensions: keepExtensions,
-            allowedExtensionNames: allowedExtensionNames
+            allowedExtensionNames: allowedExtensionNames,
+            displayNameOverride: displayNameOverride
         )
         NSLog("[SideSigner] 预处理完成，规范化基础根 Bundle ID 为: %@ (供 isideload 自动追加单一 .%@)", cleanBundleID, currentTeamID)
         
@@ -624,8 +629,7 @@ public final class SideSignerService {
     
     private func handleTwoFactorCallback(requestJSON: String, outBuf: UnsafeMutablePointer<CChar>, bufLen: Int) -> Int32 {
         print("\n📱 ==================== [Apple 2FA 双重认证请求] ====================")
-        print("📩 苹果 2FA 请求报文: \(requestJSON)")
-        NSLog("[SideSigner] 收到 Apple 2FA 双重认证请求: %@", requestJSON)
+        NSLog("[SideSigner] 收到 Apple 2FA 双重认证请求（已隐藏敏感内容）")
         
         Task { @MainActor in
             AutoSignManager.shared.showingTwoFactorInput = true
@@ -645,14 +649,20 @@ public final class SideSignerService {
         }
         
         let code = waiter.code!.trimmingCharacters(in: .whitespacesAndNewlines)
-        let answerJson = "{\"action\": \"code\", \"code\": \"\(code)\"}"
-        print("📤 正在向 Apple 提交 2FA 验证码: \(code)")
-        NSLog("[SideSigner] 提交 2FA 验证码至 Apple: %@", answerJson)
-        
-        guard let cStr = answerJson.cString(using: .utf8) else { return 0 }
-        let copyLen = min(cStr.count, bufLen)
-        memcpy(outBuf, cStr, copyLen)
+        NSLog("[SideSigner] 正在向 Apple 提交 6 位双重认证验证码")
+        // 直接在字节数组里构造应答并在写回 C 缓冲区后清零，避免在 Swift 字符串中残留可读验证码。
+        var answerBytes = Array("{\"action\": \"code\", \"code\": \"".utf8) + Array(code.utf8) + Array("\"}".utf8)
+        answerBytes.append(0)
+        let copyLen = min(answerBytes.count, bufLen)
+        guard copyLen > 0 else { return 0 }
+        answerBytes.withUnsafeBufferPointer { pointer in
+            if let base = pointer.baseAddress {
+                memcpy(outBuf, base, copyLen)
+            }
+        }
         outBuf[copyLen - 1] = 0
+        for idx in answerBytes.indices { answerBytes[idx] = 0 }
+        waiter.code = nil
         return 1
     }
     
