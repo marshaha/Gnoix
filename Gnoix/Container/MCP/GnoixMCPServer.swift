@@ -51,8 +51,9 @@ public enum GnoixMCPVersion {
     @Published public var errorMessage: String? = nil
     
     private var listener: NWListener?
-    /// VPN/utun 接口（如 Tailscale 100.x）专用监听：默认 NWListener 在部分系统上不接 utun 入站
-    private var vpnListener: NWListener?
+    /// 按地址逐个绑定的监听（LAN + VPN/utun 如 Tailscale 100.x）：
+    /// 默认 NWListener 只绑主接口，utun 入站会被拒（connection refused）
+    private var extraListeners: [NWListener] = []
     private let serverQueue = DispatchQueue(label: "cn.oily.gnoix.mcp.queue", qos: .userInitiated)
     
     /// 鉴权用令牌副本：跨队列读写需加锁，避免 String 缓冲区的并发访问
@@ -241,23 +242,32 @@ public enum GnoixMCPVersion {
             nwListener.start(queue: serverQueue)
             self.listener = nwListener
 
-            // 第二监听：requiredInterfaceType=.other 覆盖 VPN/utun（Tailscale 100.64/10 等），
-            // 与默认监听同端口（allowLocalEndpointReuse）。失败不影响 LAN 监听。
-            let vpnParams = NWParameters.tcp
-            vpnParams.allowLocalEndpointReuse = true
-            vpnParams.requiredInterfaceType = .other
-            vpnParams.includePeerToPeer = true
-            if let vpn = try? NWListener(using: vpnParams, on: nwPort) {
-                vpn.newConnectionHandler = { [weak self] connection in
+            // 逐地址监听：每个可用 IPv4（LAN + utun/Tailscale 100.64/10，不看 flags）
+            // 各绑一个 requiredLocalEndpoint 监听，覆盖默认监听不接 utun 入站的问题。
+            let bindIPs = Self.allBindableIPv4()
+            NSLog("[GnoixMCP] 逐地址监听候选: %@", bindIPs.joined(separator: ", "))
+            for ip in bindIPs {
+                let params = NWParameters.tcp
+                params.allowLocalEndpointReuse = true
+                params.prohibitedInterfaceTypes = []
+                params.includePeerToPeer = true
+                params.requiredLocalEndpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(ip), port: nwPort)
+                guard let extra = try? NWListener(using: params) else { continue }
+                extra.newConnectionHandler = { [weak self] connection in
                     self?.handleNewConnection(connection)
                 }
-                vpn.stateUpdateHandler = { state in
-                    if case .ready = state {
-                        NSLog("[GnoixMCP] 🚀 VPN/utun 监听已就绪（Tailscale 等 100.x 可达）")
+                extra.stateUpdateHandler = { state in
+                    switch state {
+                    case .ready:
+                        NSLog("[GnoixMCP] 🚀 监听就绪 %@:%d", ip, self.port)
+                    case .failed(let err):
+                        NSLog("[GnoixMCP] ⚠️ 监听 %@ 失败: %@", ip, err.localizedDescription)
+                    default:
+                        break
                     }
                 }
-                vpn.start(queue: serverQueue)
-                self.vpnListener = vpn
+                extra.start(queue: serverQueue)
+                self.extraListeners.append(extra)
             }
             DispatchQueue.main.async {
                 UserDefaults.standard.set(true, forKey: Self.mcpEnabledKey)
@@ -274,8 +284,8 @@ public enum GnoixMCPVersion {
         guard isRunning || listener != nil else { return }
         listener?.cancel()
         listener = nil
-        vpnListener?.cancel()
-        vpnListener = nil
+        extraListeners.forEach { $0.cancel() }
+        extraListeners = []
         
         // SSE 集合只在 serverQueue 上操作，这里必须切到同一队列，避免并发读写 Dictionary
         serverQueue.async { [weak self] in
@@ -2060,11 +2070,23 @@ public enum GnoixMCPVersion {
     public static func getDeviceWiFiOrLocalIP() -> String {
         // 优先 Tailscale 等 CGNAT 100.64/10 的 utun 地址（跨网可达），其次局域网
         if let utun = NetworkInterface.ipv4Entries().first(where: {
-            $0.name.hasPrefix("utun") && $0.isActive && Self.isCGNAT100($0.address)
+            $0.name.hasPrefix("utun") && Self.isCGNAT100($0.address)
         }) {
             return utun.address
         }
         return NetworkInterface.primaryLANIPv4() ?? "127.0.0.1"
+    }
+
+    /// 所有可绑定的 IPv4：LAN + utun（Tailscale 等），排除回环/链路本地/蜂窝
+    static func allBindableIPv4() -> [String] {
+        var seen = Set<String>()
+        return NetworkInterface.ipv4Entries().compactMap { entry in
+            guard entry.isUsableLANAddress,
+                  !entry.name.hasPrefix("pdp_ip"),
+                  !seen.contains(entry.address) else { return nil }
+            seen.insert(entry.address)
+            return entry.address
+        }
     }
 
     private static func isCGNAT100(_ ip: String) -> Bool {
