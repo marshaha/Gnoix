@@ -32,18 +32,18 @@ public final class ContainerDataProfileManager {
     public static let shared = ContainerDataProfileManager()
     private init() {}
 
-    private var documentsURL: URL {
+    nonisolated private var documentsURL: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     }
 
-    private func dataFolderURL(for uuid: String) -> URL {
+    nonisolated private func dataFolderURL(for uuid: String) -> URL {
         documentsURL
             .appendingPathComponent("Data", isDirectory: true)
             .appendingPathComponent("Application", isDirectory: true)
             .appendingPathComponent(uuid, isDirectory: true)
     }
 
-    private func readContainerInfo(for uuid: String) -> [String: Any] {
+    nonisolated private func readContainerInfo(for uuid: String) -> [String: Any] {
         let url = dataFolderURL(for: uuid).appendingPathComponent("LCContainerInfo.plist")
         guard let data = try? Data(contentsOf: url),
               let dict = (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? [String: Any] else {
@@ -54,7 +54,7 @@ public final class ContainerDataProfileManager {
 
     /// 逐容器隔离开关（写 LCContainerInfo.plist，LC 核心下次启动读取）。
     /// 开启 App Group 隔离后客态读的是容器内独立目录，旧共享目录里的登录态不会带过来，需重新登录。
-    public func setIsolation(for uuid: String, isolateAppGroup: Bool? = nil, spoofIdentifierForVendor: Bool? = nil) {
+    nonisolated public func setIsolation(for uuid: String, isolateAppGroup: Bool? = nil, spoofIdentifierForVendor: Bool? = nil) {
         var info = readContainerInfo(for: uuid)
         if let isolateAppGroup { info["isolateAppGroup"] = isolateAppGroup }
         if let spoofIdentifierForVendor {
