@@ -1327,10 +1327,14 @@ static void LCServeConnection(int fd) {  // needs #include <sys/time.h>
     close(fd);
 }
 
+static void GnoixInstallKeychainIsolation(void);
 void GnoixGuestStartSidecar(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         signal(SIGPIPE, SIG_IGN);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            GnoixInstallKeychainIsolation();
+        });
         LCGuestLogBeginCapture();
         NSSetUncaughtExceptionHandler(&LCGuestExceptionHandler);
         signal(SIGSEGV, LCGuestSignalHandler);
@@ -1373,4 +1377,77 @@ void GnoixGuestStartSidecar(void) {
             }
         });
     });
+}
+
+// MARK: - Keychain 命名空间隔离
+// LC 的 SecItem hook 在 keychain 组 entitlement 被签名裁剪时整组不装，
+// 多开分身共用宿主默认 Keychain，登录 token 互覆盖。这里在客态进程内
+// 再加一层：service/account/label 加容器 UUID 后缀 + alis 标记，
+// 即使共用同一 access group 也互不可见。延迟到 LC bootstrap 之后安装，
+// 保证 GOT 最终指向本 hook；底层直调 Security 原函数绕过 LC hook。
+#include <dlfcn.h>
+extern void litehook_rebind_symbol(const void *targetHeader, void *replacee, void *replacement, bool (*exceptionFilter)(const void *header));
+
+static NSString *gKCContainerUUID = nil;
+static OSStatus (*origKCAdd)(CFDictionaryRef, CFTypeRef *) = NULL;
+static OSStatus (*origKCCopy)(CFDictionaryRef, CFTypeRef *) = NULL;
+static OSStatus (*origKCUpdate)(CFDictionaryRef, CFDictionaryRef) = NULL;
+static OSStatus (*origKCDelete)(CFDictionaryRef) = NULL;
+
+static NSString *KCSuffix(void) {
+    return [NSString stringWithFormat:@".gnoix.%@", gKCContainerUUID ?: @""];
+}
+static NSMutableDictionary *KCNamespaced(NSDictionary *in, BOOL isAdd) {
+    NSMutableDictionary *d = in.mutableCopy;
+    NSString *suffix = KCSuffix();
+    for (id key in @[(__bridge id)kSecAttrService, (__bridge id)kSecAttrAccount, (__bridge id)kSecAttrLabel]) {
+        id v = d[key];
+        if ([v isKindOfClass:NSString.class] && ![v hasSuffix:suffix]) {
+            d[key] = [v stringByAppendingString:suffix];
+        }
+    }
+    if (isAdd) d[@"alis"] = gKCContainerUUID ?: @"";
+    return d;
+}
+static OSStatus hookKCAdd(CFDictionaryRef attrs, CFTypeRef *result) {
+    return origKCAdd((__bridge CFDictionaryRef)KCNamespaced((__bridge NSDictionary *)attrs, YES), result);
+}
+static OSStatus hookKCCopy(CFDictionaryRef query, CFTypeRef *result) {
+    return origKCCopy((__bridge CFDictionaryRef)KCNamespaced((__bridge NSDictionary *)query, NO), result);
+}
+static OSStatus hookKCUpdate(CFDictionaryRef query, CFDictionaryRef attrs) {
+    return origKCUpdate((__bridge CFDictionaryRef)KCNamespaced((__bridge NSDictionary *)query, NO),
+                        (__bridge CFDictionaryRef)KCNamespaced((__bridge NSDictionary *)attrs, NO));
+}
+static OSStatus hookKCDelete(CFDictionaryRef query) {
+    return origKCDelete((__bridge CFDictionaryRef)KCNamespaced((__bridge NSDictionary *)query, NO));
+}
+
+static void GnoixInstallKeychainIsolation(void) {
+    // 等 LC bootstrap 把 HOME 切到客态容器（LCContainerInfo.plist 可读）
+    for (int i = 0; i < 100; i++) {
+        NSString *home = NSHomeDirectory();
+        NSString *infoPath = [home stringByAppendingPathComponent:@"LCContainerInfo.plist"];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:infoPath]) {
+            gKCContainerUUID = home.lastPathComponent;
+            break;
+        }
+        usleep(100 * 1000);
+    }
+    if (!gKCContainerUUID.length) {
+        fprintf(stderr, "[GnoixKC] 未找到客态容器，跳过 Keychain 隔离\n");
+        return;
+    }
+    void *sec = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_NOW);
+    if (!sec) return;
+    origKCAdd = dlsym(sec, "SecItemAdd");
+    origKCCopy = dlsym(sec, "SecItemCopyMatching");
+    origKCUpdate = dlsym(sec, "SecItemUpdate");
+    origKCDelete = dlsym(sec, "SecItemDelete");
+    if (!origKCAdd || !origKCCopy || !origKCUpdate || !origKCDelete) return;
+    litehook_rebind_symbol(NULL, (void *)SecItemAdd, (void *)hookKCAdd, NULL);
+    litehook_rebind_symbol(NULL, (void *)SecItemCopyMatching, (void *)hookKCCopy, NULL);
+    litehook_rebind_symbol(NULL, (void *)SecItemUpdate, (void *)hookKCUpdate, NULL);
+    litehook_rebind_symbol(NULL, (void *)SecItemDelete, (void *)hookKCDelete, NULL);
+    fprintf(stderr, "[GnoixKC] Keychain 命名空间隔离已安装 container=%s\n", gKCContainerUUID.UTF8String);
 }
