@@ -116,16 +116,9 @@ public enum GnoixHostIdentity {
     public static func alertMessageForNewAppInstall(targetBundleID: String? = nil) -> String {
         let targetID = targetBundleID ?? canonicalBundleID ?? "cn.oily.gnoix.<TeamID>"
         return """
-        当前运行 ID (\(currentBundleID)) 与规范 ID (\(targetID)) 不一致，iOS 将判定为全新应用，无法直接就地覆盖旧版本。
+        当前运行 ID（\(currentBundleID)）与规范 ID（\(targetID)）不同，iOS 会将其作为新应用安装，无法原地覆盖旧版。
 
-        ⚠️【特别提醒：桌面 3 个自签名额限制】
-        免费 Apple ID 最多只允许在主屏幕同时安装 3 个自签应用！如果您的桌面上此时已经安装了 3 个自签应用（含当前旧版本），iOS 会因名额超限直接拒绝安装新应用，导致安装失败！
-
-        💡【您应该怎么做】：
-        1. 请先检查手机桌面自签应用数量；
-        2. 若桌面已有 3 个自签应用，请先在桌面上手动卸载一个（如卸载旧版应用或其它不常用自签应用，重要数据请提前导出备份）；
-        3. 确保桌面自签应用少于 3 个后，再继续执行安装；
-        4. 安装成功后桌面上会出现规范版图标，打开新版本即可使用。
+        免费 Apple ID 最多同时激活 3 个桌面自签应用。若桌面已满 3 个（含当前旧版），请先备份重要数据并在桌面卸载一个自签应用，腾出名额后再继续安装。
         """
     }
 }
@@ -273,7 +266,7 @@ public struct HostIdentityMigrationView: View {
             Text("迁移三步")
                 .font(.footnote.weight(.semibold))
             stepRow(index: 1, text: "导出旧实例数据备份（下方按钮，存到「文件」App 或隔空投送）")
-            stepRow(index: 2, text: "到「自动签名」页执行宿主重签 → 用规范 ID 安装新实例")
+            stepRow(index: 2, text: "点击下方「开始迁移」按钮 → 用规范 ID 重签并安装新实例")
             stepRow(index: 3, text: "打开新实例，导入刚才的备份，核对沙盒应用与证书后删除旧实例")
         }
         .padding(14)
@@ -368,15 +361,7 @@ public struct HostIdentityMigrationView: View {
         isInstalling = true
         installMessage = "正在准备…"
         Task { @MainActor in
-            let hostApp = SideloadedApp(
-                bundleID: Bundle.main.bundleIdentifier ?? currentID,
-                appName: "Gnoix",
-                version: (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0",
-                isHostApp: true,
-                installedDate: Date(),
-                expirationDate: Date().addingTimeInterval(7 * 86400)
-            )
-            let result = await AutoSignManager.shared.resignAndInstallApp(hostApp)
+            let result = await AutoSignManager.shared.clonePersonalSignedHostApp()
             isInstalling = false
             installMessage = result.message
         }

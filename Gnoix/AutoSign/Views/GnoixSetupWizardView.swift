@@ -14,6 +14,7 @@ public struct GnoixSetupWizardView: View {
 
     @ObservedObject private var autoSignManager = AutoSignManager.shared
     @ObservedObject private var loopbackVPN = LoopbackVPNManager.shared
+    @ObservedObject private var builtInLoopback = BuiltInLoopbackVPNManager.shared
 
     private let isExternalBootstrapMode: Bool
     private let onFinish: (() -> Void)?
@@ -143,6 +144,8 @@ public struct GnoixSetupWizardView: View {
         }
         .onAppear {
             loopbackVPN.refreshStatus()
+            builtInLoopback.refreshEligibility()
+            builtInLoopback.refreshStatus()
         }
         .onChange(of: scenePhase) { phase in
             if phase == .active {
@@ -159,7 +162,11 @@ public struct GnoixSetupWizardView: View {
         }
         .sheet(isPresented: $showingOnDevicePairing) {
             OnDevicePairingSheetView { _ in
-                showToast("配对文件已就绪")
+                if let persistError = autoSignManager.pairingPersistenceError {
+                    showToast("配对已生效，持久化待重试：\(persistError)")
+                } else {
+                    showToast("配对文件已就绪")
+                }
             }
         }
         .sheet(isPresented: $showingWireGuardShareSheet) {
@@ -269,21 +276,29 @@ public struct GnoixSetupWizardView: View {
             )
 
             VStack(spacing: 10) {
-                Text("开启回环 VPN")
+                Text("本机通道")
                     .font(.system(size: 28, weight: .bold, design: .rounded))
 
-                Text("用于本机免电脑签名、安装与 7 天续签")
+                Text("Wi-Fi / 热点免 VPN 直连，或回环 VPN（Clash Mi / WireGuard / 内置回环）任一就绪即可")
                     .font(.system(size: 15.5))
                     .foregroundColor(.secondary)
                     .multilineTextAlignment(.center)
-                    .padding(.horizontal, 32)
+                    .padding(.horizontal, 28)
             }
 
-            statusPill(
-                text: isVPNReady ? "回环通道已连接" : "未检测到回环 VPN",
-                isReady: isVPNReady,
-                warningColor: .orange
-            )
+            VStack(spacing: 6) {
+                statusPill(
+                    text: isVPNReady ? "本机通道已就绪" : "本机通道未就绪",
+                    isReady: isVPNReady,
+                    warningColor: .orange
+                )
+
+                Text(channelDetailText)
+                    .font(.system(size: 12.5))
+                    .foregroundColor(isVPNReady ? .green : .secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 28)
+            }
 
             Spacer()
 
@@ -293,8 +308,49 @@ public struct GnoixSetupWizardView: View {
                         goToNextStep()
                     }
                 } else {
-                    primaryActionButton(title: "打开 LocalDevVPN", color: .blue) {
-                        openLocalDevVPN()
+                    if builtInLoopback.canEnable {
+                        primaryActionButton(
+                            title: builtInLoopback.isBusy
+                                ? "正在处理内置回环..."
+                                : (builtInLoopback.isEnabled ? "关闭内置回环 VPN" : "开启内置回环 VPN"),
+                            color: .teal
+                        ) {
+                            Task {
+                                await builtInLoopback.setEnabled(!builtInLoopback.isEnabled)
+                                loopbackVPN.refreshStatus()
+                            }
+                        }
+
+                        if let reason = builtInLoopback.disabledReason {
+                            Text(reason)
+                                .font(.system(size: 12))
+                                .foregroundColor(.secondary)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 24)
+                        } else if let err = builtInLoopback.lastError, !err.isEmpty {
+                            Text(err)
+                                .font(.system(size: 12))
+                                .foregroundColor(.orange)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 24)
+                        }
+
+                        Button {
+                            openLocalDevVPN()
+                        } label: {
+                            Text("改用 LocalDevVPN / 系统 VPN")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundColor(.blue)
+                        }
+                    } else {
+                        primaryActionButton(title: "打开 LocalDevVPN", color: .blue) {
+                            openLocalDevVPN()
+                        }
+                        Text("已支持 LocalDevVPN / WireGuard / 软路由 10.7.0.1 回环；开启后返回本页自动识别，也可连接 Wi‑Fi 或个人热点走免 VPN 直连。")
+                            .font(.system(size: 12))
+                            .foregroundColor(.secondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 24)
                     }
 
                     HStack(spacing: 16) {
@@ -338,6 +394,17 @@ public struct GnoixSetupWizardView: View {
         }
     }
 
+    private var channelDetailText: String {
+        if isVPNReady {
+            let name = loopbackVPN.activeVPNName.trimmingCharacters(in: .whitespacesAndNewlines)
+            return name.isEmpty || name == "未连接" ? "已完成真实握手检测" : "当前通道：\(name)"
+        }
+        if builtInLoopback.canEnable {
+            return "可开启内置回环，也可使用外部 LocalDevVPN / WireGuard"
+        }
+        return "当前安装包未启用内置回环，可使用 LocalDevVPN / WireGuard / 软路由"
+    }
+
     // MARK: - Step 2: 设备配对文件
 
     private var pairingStepView: some View {
@@ -353,11 +420,11 @@ public struct GnoixSetupWizardView: View {
                 Text("导入配对文件")
                     .font(.system(size: 28, weight: .bold, design: .rounded))
 
-                Text("选择 .mobiledevicepairing 文件以授权本机安装")
-                    .font(.system(size: 15.5))
+                Text("GnoixPair 导出的 Lockdown 文件支持 Wi‑Fi/热点免 VPN 直连；iOS 27 免电脑配对生成 RemotePairing 凭证，两者同设备会自动合并互补")
+                    .font(.system(size: 14.5))
                     .foregroundColor(.secondary)
                     .multilineTextAlignment(.center)
-                    .padding(.horizontal, 32)
+                    .padding(.horizontal, 28)
             }
 
             statusPill(
@@ -392,6 +459,17 @@ public struct GnoixSetupWizardView: View {
                         Text("iOS 27+ 免电脑自建配对")
                             .font(.system(size: 13.5, weight: .medium))
                             .foregroundColor(.teal)
+                    }
+
+                    Button {
+                        UIApplication.shared.open(GnoixGitHubLinks.gnoixPairAndroidAPKURL)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "square.and.arrow.down")
+                            Text("安卓 GnoixPair（OTG 连接 iPhone 生成 Lockdown 文件）")
+                        }
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(.blue)
                     }
                 }
             }
@@ -627,8 +705,11 @@ public struct GnoixSetupWizardView: View {
 
     private func pickPairingFile() {
         DocumentPickerHelper.pickPairingFile { pairing in
-            autoSignManager.savePairingFile(pairing)
-            showToast("配对文件导入成功")
+            if autoSignManager.savePairingFile(pairing) {
+                showToast("配对文件导入成功")
+            } else {
+                showToast("配对已生效，持久化失败: \(autoSignManager.pairingPersistenceError ?? "Keychain 写入失败")")
+            }
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         } onError: { errMsg in
             showToast(errMsg)

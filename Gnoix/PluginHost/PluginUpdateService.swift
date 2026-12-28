@@ -174,18 +174,36 @@ public final class PluginUpdateService: ObservableObject {
 
     // MARK: - 下载并安装单个 / 全部更新
 
+    /// 通用插件包下载、SHA-256 校验与安装管线（供自更新与插件商店共同复用）
     @discardableResult
-    public func installUpdate(for pluginID: String) async throws -> GnoixPluginManifest {
-        guard let candidate = availableUpdates[pluginID] else {
-            throw PluginUpdateError.invalidMetadata("未找到该插件的可用更新信息")
-        }
-        guard candidate.isAPICompatible else {
-            let err = PluginUpdateError.incompatibleAPI(pluginAPI: candidate.apiVersion, hostAPI: ModulePluginLoader.apiVersion)
+    public func downloadAndInstallPackage(
+        pluginID: String,
+        downloadURL: URL,
+        expectedSHA256: String?,
+        expectedBytes: Int64?,
+        apiVersion: Int
+    ) async throws -> GnoixPluginManifest {
+        guard apiVersion == ModulePluginLoader.apiVersion else {
+            let err = PluginUpdateError.incompatibleAPI(pluginAPI: apiVersion, hostAPI: ModulePluginLoader.apiVersion)
             installStates[pluginID] = .failed(message: err.localizedDescription)
             throw err
         }
-        guard candidate.downloadURL.scheme?.lowercased() == "https" else {
-            let err = PluginUpdateError.insecureURL(candidate.downloadURL.absoluteString)
+        guard downloadURL.scheme?.lowercased() == "https" else {
+            let err = PluginUpdateError.insecureURL(downloadURL.absoluteString)
+            installStates[pluginID] = .failed(message: err.localizedDescription)
+            throw err
+        }
+
+        // SHA-256 必填且必须为 64 位十六进制，缺失或格式非法一律拒绝安装
+        guard let normalizedHash = expectedSHA256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !normalizedHash.isEmpty else {
+            let err = PluginUpdateError.invalidMetadata("插件索引缺少 SHA-256 校验值（index 中 sha256 为必填项），已拒绝安装")
+            installStates[pluginID] = .failed(message: err.localizedDescription)
+            throw err
+        }
+        let hexSet = CharacterSet(charactersIn: "0123456789abcdef")
+        guard normalizedHash.count == 64, normalizedHash.unicodeScalars.allSatisfy({ hexSet.contains($0) }) else {
+            let err = PluginUpdateError.invalidMetadata("插件索引 SHA-256 校验值格式非法，已拒绝安装")
             installStates[pluginID] = .failed(message: err.localizedDescription)
             throw err
         }
@@ -196,38 +214,91 @@ public final class PluginUpdateService: ObservableObject {
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let filename = candidate.downloadURL.lastPathComponent.isEmpty
+        let filename = downloadURL.lastPathComponent.isEmpty
             ? "\(pluginID).gnoixplugin"
-            : candidate.downloadURL.lastPathComponent
+            : downloadURL.lastPathComponent
         let destFile = tempDir.appendingPathComponent(filename)
 
         do {
-            try await downloadFile(from: candidate.downloadURL, to: destFile) { [weak self] progress in
-                Task { @MainActor in
-                    self?.installStates[pluginID] = .downloading(progress: progress)
+            // 插件包若来自 GitHub（Releases / raw / githubusercontent），优先走当前加速节点，
+            // 失败自动切换其它节点，最后回退官方直连；每条线路下载后都执行 SHA-256 校验。
+            let candidates = Self.downloadCandidateURLs(for: downloadURL)
+            var lastDownloadError: Error?
+            var verified = false
+            for (index, candidate) in candidates.enumerated() {
+                try Task.checkCancellation()
+                if index > 0 || FileManager.default.fileExists(atPath: destFile.path) {
+                    try? FileManager.default.removeItem(at: destFile)
+                }
+                installStates[pluginID] = .downloading(progress: 0.0)
+                do {
+                    try await downloadFile(
+                        from: candidate,
+                        to: destFile,
+                        expectedBytes: expectedBytes
+                    ) { [weak self] progress in
+                        Task { @MainActor [weak self] in
+                            guard let self, case .downloading = self.installStates[pluginID] else { return }
+                            self.installStates[pluginID] = .downloading(progress: progress)
+                        }
+                    }
+
+                    installStates[pluginID] = .verifying
+                    let actualHash = try await Task.detached(priority: .userInitiated) {
+                        try Self.sha256Hex(of: destFile)
+                    }.value
+                    guard actualHash == normalizedHash else {
+                        let mismatch = PluginUpdateError.checksumMismatch(expected: normalizedHash, actual: actualHash)
+                        lastDownloadError = mismatch
+                        NSLog("[PluginUpdate] ⚠️ 插件下载线路校验不一致，切换下一线路 (%d/%d): %@",
+                              index + 1, candidates.count, candidate.absoluteString)
+                        try? FileManager.default.removeItem(at: destFile)
+                        continue
+                    }
+                    verified = true
+                    break
+                } catch {
+                    if Task.isCancelled || error is CancellationError { throw error }
+                    lastDownloadError = error
+                    try? FileManager.default.removeItem(at: destFile)
+                    NSLog("[PluginUpdate] ⚠️ 插件下载线路失败 (%d/%d) %@: %@",
+                          index + 1, candidates.count, candidate.absoluteString, error.localizedDescription)
                 }
             }
-
-            if let expectedHash = candidate.sha256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-               !expectedHash.isEmpty {
-                installStates[pluginID] = .verifying
-                let actualHash = try await Task.detached(priority: .userInitiated) {
-                    try Self.sha256Hex(of: destFile)
-                }.value
-                guard actualHash == expectedHash else {
-                    throw PluginUpdateError.checksumMismatch(expected: expectedHash, actual: actualHash)
-                }
+            guard verified else {
+                throw lastDownloadError ?? PluginUpdateError.downloadFailed("所有下载线路均失败")
             }
 
             installStates[pluginID] = .installing
-            let installedManifest = try ModulePluginLoader.shared.installPlugin(from: destFile)
+            // 安装前/后均校验 manifest.id 与索引 id 一致
+            let installedManifest = try ModulePluginLoader.shared.installPlugin(from: destFile, expectedID: pluginID)
+            guard installedManifest.id.caseInsensitiveCompare(pluginID) == .orderedSame else {
+                throw PluginUpdateError.invalidMetadata("已下载插件 manifest.id（\(installedManifest.id)）与索引 id（\(pluginID)）不一致，已拒绝安装")
+            }
             availableUpdates.removeValue(forKey: pluginID)
+            if let matchedKey = availableUpdates.keys.first(where: { $0.caseInsensitiveCompare(pluginID) == .orderedSame }) {
+                availableUpdates.removeValue(forKey: matchedKey)
+            }
             installStates[pluginID] = .completed(version: installedManifest.version)
             return installedManifest
         } catch {
             installStates[pluginID] = .failed(message: error.localizedDescription)
             throw error
         }
+    }
+
+    @discardableResult
+    public func installUpdate(for pluginID: String) async throws -> GnoixPluginManifest {
+        guard let candidate = availableUpdates[pluginID] else {
+            throw PluginUpdateError.invalidMetadata("未找到该插件的可用更新信息")
+        }
+        return try await downloadAndInstallPackage(
+            pluginID: pluginID,
+            downloadURL: candidate.downloadURL,
+            expectedSHA256: candidate.sha256,
+            expectedBytes: candidate.fileSize,
+            apiVersion: candidate.apiVersion
+        )
     }
 
     public func installAllAvailableUpdates() async -> (succeeded: Int, failed: Int) {
@@ -249,20 +320,65 @@ public final class PluginUpdateService: ObservableObject {
 
     // MARK: - 网络请求与元数据解析
 
-    nonisolated private static func fetchMetadataData(urlString: String) async throws -> Data {
+    /// GitHub 插件包下载候选线路：当前加速节点 → 其它已配置节点 → 原始链接兜底。
+    nonisolated static func downloadCandidateURLs(for url: URL) -> [URL] {
+        var list = GitHubAccelerationHelper.isGitHubURL(url.absoluteString)
+            ? GitHubAccelerationHelper.candidateURLs(for: url)
+            : [url]
+        // 若索引里写的是某个已加速地址，cleanOriginalURLString 可能将其还原；
+        // 保留原始 URL 作为最后兜底，避免未知代理前缀导致所有线路失效。
+        if !list.contains(where: { $0.absoluteString == url.absoluteString }) {
+            list.append(url)
+        }
+        return list
+    }
+
+    nonisolated private static func metadataCandidateURLs(for url: URL) -> [URL] {
+        guard GitHubAccelerationHelper.isGitHubURL(url.absoluteString) else { return [url] }
+        if url.host?.lowercased() == "api.github.com" {
+            // GitHub API 多数公共镜像不支持，先直连；失败再尝试当前加速节点
+            let accelerated = GitHubAccelerationHelper.acceleratedURL(for: url)
+            var list = [url]
+            if accelerated.absoluteString != url.absoluteString {
+                list.append(accelerated)
+            }
+            return list
+        }
+        return downloadCandidateURLs(for: url)
+    }
+
+    nonisolated static func fetchMetadataData(urlString: String) async throws -> Data {
         guard let url = URL(string: urlString), url.scheme?.lowercased() == "https" else {
             throw PluginUpdateError.insecureURL(urlString)
         }
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
-        request.setValue("GnoixPluginUpdater/1.0", forHTTPHeaderField: "User-Agent")
-        if url.host?.lowercased() == "api.github.com" {
-            request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        let candidates = metadataCandidateURLs(for: url)
+        var lastError: Error?
+        for (index, candidate) in candidates.enumerated() {
+            try Task.checkCancellation()
+            do {
+                var request = URLRequest(url: candidate, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+                request.setValue("GnoixPluginUpdater/1.0", forHTTPHeaderField: "User-Agent")
+                if url.host?.lowercased() == "api.github.com" {
+                    request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+                }
+                let (data, response) = try await URLSession.shared.data(for: request)
+                if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    throw PluginUpdateError.invalidMetadata("HTTP \(http.statusCode)")
+                }
+                // 加速节点失败时可能返回 200 HTML 错误页，校验为 JSON 再接受，避免误判「暂无更新」
+                let trimmed = data.drop(while: { $0 == 0x20 || $0 == 0x0A || $0 == 0x0D || $0 == 0x09 })
+                guard let first = trimmed.first, first == 0x7B || first == 0x5B else {
+                    throw PluginUpdateError.invalidMetadata("响应不是有效 JSON")
+                }
+                return data
+            } catch {
+                if Task.isCancelled || error is CancellationError { throw error }
+                lastError = error
+                NSLog("[PluginUpdate] ⚠️ 插件元数据线路失败 (%d/%d) %@: %@",
+                      index + 1, candidates.count, candidate.absoluteString, error.localizedDescription)
+            }
         }
-        let (data, response) = try await URLSession.shared.data(for: request)
-        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            throw PluginUpdateError.invalidMetadata("HTTP \(http.statusCode)")
-        }
-        return data
+        throw lastError ?? PluginUpdateError.invalidMetadata("无法获取插件元数据")
     }
 
     /// 兼容三种响应结构：聚合索引 JSON、单插件 JSON、GitHub Releases API
@@ -294,6 +410,10 @@ public final class PluginUpdateService: ObservableObject {
                 .replacingOccurrences(of: #"^[vV]"#, with: "", options: .regularExpression)
             let size = (matchedAsset?["size"] as? NSNumber)?.int64Value
             let body = (obj["body"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            var digestSHA: String? = nil
+            if let digest = matchedAsset?["digest"] as? String, digest.lowercased().hasPrefix("sha256:") {
+                digestSHA = String(digest.dropFirst("sha256:".count))
+            }
             return PluginUpdateCandidate(
                 id: record.id,
                 name: record.name,
@@ -301,7 +421,7 @@ public final class PluginUpdateService: ObservableObject {
                 latestVersion: normalizedVersion,
                 apiVersion: record.apiVersion,
                 downloadURL: dlURL,
-                sha256: nil,
+                sha256: digestSHA,
                 fileSize: size,
                 changelog: body?.isEmpty == true ? nil : body
             )
@@ -326,7 +446,17 @@ public final class PluginUpdateService: ObservableObject {
             return nil
         }
         let apiVer = (entry["apiVersion"] as? Int) ?? record.apiVersion
-        let sha = entry["sha256"] as? String
+        // 第 4 批 hotd0g：index 中 SHA256 改为必填（64 位十六进制），缺失拒绝进入可安装更新。
+        guard let rawSha = entry["sha256"] as? String else {
+            NSLog("[PluginUpdate] ⚠️ 索引条目 %@ 缺少 sha256，已拒绝更新", record.id)
+            return nil
+        }
+        let sha = rawSha.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let hexSet = CharacterSet(charactersIn: "0123456789abcdef")
+        guard sha.count == 64, sha.unicodeScalars.allSatisfy({ hexSet.contains($0) }) else {
+            NSLog("[PluginUpdate] ⚠️ 索引条目 %@ 的 sha256 非法，已拒绝更新", record.id)
+            return nil
+        }
         let size = (entry["size"] as? NSNumber)?.int64Value ?? (entry["fileSize"] as? NSNumber)?.int64Value
         let changelog: String?
         if let lines = entry["changelog"] as? [String] {
@@ -382,32 +512,79 @@ public final class PluginUpdateService: ObservableObject {
     private func downloadFile(
         from url: URL,
         to destination: URL,
+        expectedBytes: Int64?,
         onProgress: @escaping @Sendable (Double) -> Void
     ) async throws {
-        let delegate = PluginDownloadDelegate(onProgress: onProgress)
+        let delegate = PluginDownloadDelegate(
+            destination: destination,
+            fallbackExpectedBytes: expectedBytes,
+            onProgress: onProgress
+        )
         let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
 
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 120)
+        // 空闲 30 秒无数据即判定线路失效；代理节点卡死时快速切换下一节点
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
         request.setValue("GnoixPluginUpdater/1.0", forHTTPHeaderField: "User-Agent")
 
-        let (tempURL, response) = try await session.download(for: request)
-        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            throw PluginUpdateError.downloadFailed("HTTP \(http.statusCode)")
+        let task = session.downloadTask(with: request)
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                delegate.attach(continuation: continuation)
+                if Task.isCancelled {
+                    task.cancel()
+                } else {
+                    task.resume()
+                }
+            }
+        } onCancel: {
+            task.cancel()
         }
-        if FileManager.default.fileExists(atPath: destination.path) {
-            try FileManager.default.removeItem(at: destination)
-        }
-        try FileManager.default.moveItem(at: tempURL, to: destination)
-        onProgress(1.0)
     }
 }
 
-private final class PluginDownloadDelegate: NSObject, URLSessionDownloadDelegate {
+private final class PluginDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let destination: URL
+    private let fallbackExpectedBytes: Int64?
     private let onProgress: @Sendable (Double) -> Void
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Void, Error>?
+    private var didResume = false
+    private var lastReportedProgress: Double = 0
+    private var lastReportTimestamp: TimeInterval = 0
 
-    init(onProgress: @escaping @Sendable (Double) -> Void) {
+    init(
+        destination: URL,
+        fallbackExpectedBytes: Int64?,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) {
+        self.destination = destination
+        self.fallbackExpectedBytes = fallbackExpectedBytes
         self.onProgress = onProgress
+    }
+
+    func attach(continuation: CheckedContinuation<Void, Error>) {
+        lock.lock()
+        self.continuation = continuation
+        lock.unlock()
+    }
+
+    private func finishOnce(with result: Result<Void, Error>) {
+        lock.lock()
+        guard !didResume, let cont = continuation else {
+            lock.unlock()
+            return
+        }
+        didResume = true
+        continuation = nil
+        lock.unlock()
+
+        switch result {
+        case .success:
+            cont.resume()
+        case .failure(let error):
+            cont.resume(throwing: error)
+        }
     }
 
     func urlSession(
@@ -417,10 +594,57 @@ private final class PluginDownloadDelegate: NSObject, URLSessionDownloadDelegate
         totalBytesWritten: Int64,
         totalBytesExpectedToWrite: Int64
     ) {
-        guard totalBytesExpectedToWrite > 0 else { return }
-        let ratio = min(1.0, max(0.0, Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)))
+        let expected = totalBytesExpectedToWrite > 0
+            ? totalBytesExpectedToWrite
+            : (fallbackExpectedBytes ?? 0)
+        guard expected > 0 else { return }
+
+        let ratio = min(0.99, max(0.0, Double(totalBytesWritten) / Double(expected)))
+        let now = Date.timeIntervalSinceReferenceDate
+
+        lock.lock()
+        let delta = ratio - lastReportedProgress
+        let elapsed = now - lastReportTimestamp
+        guard delta >= 0.01 || elapsed >= 0.05 else {
+            lock.unlock()
+            return
+        }
+        lastReportedProgress = ratio
+        lastReportTimestamp = now
+        lock.unlock()
+
         onProgress(ratio)
     }
 
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {}
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didFinishDownloadingTo location: URL
+    ) {
+        if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            finishOnce(with: .failure(PluginUpdateError.downloadFailed("HTTP \(http.statusCode)")))
+            return
+        }
+
+        do {
+            let fm = FileManager.default
+            if fm.fileExists(atPath: destination.path) {
+                try fm.removeItem(at: destination)
+            }
+            try fm.moveItem(at: location, to: destination)
+            onProgress(1.0)
+            finishOnce(with: .success(()))
+        } catch {
+            finishOnce(with: .failure(error))
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error {
+            finishOnce(with: .failure(error))
+        } else {
+            // 若未触发 didFinishDownloadingTo 就结束，兜底返回下载失败避免永久挂起
+            finishOnce(with: .failure(PluginUpdateError.downloadFailed("下载意外中断")))
+        }
+    }
 }

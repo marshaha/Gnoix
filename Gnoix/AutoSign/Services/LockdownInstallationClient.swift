@@ -6,6 +6,10 @@ import Network
 /// 本地 Lockdown 与免电脑安装客户端
 /// 通过本地 62078 端口 (支持本地回环 VPN / Wi-Fi 同步) 与系统的 lockdownd、com.apple.afc 及 com.apple.mobile.installation_proxy 服务通信，
 /// 实现将已签名的 IPA 真正写入 iOS SpringBoard 桌面。
+private final class LockdownInstallProgressBox {
+    var maxPercent: Double = 0
+}
+
 public final class LockdownInstallationClient {
     public static let shared = LockdownInstallationClient()
     
@@ -30,6 +34,14 @@ public final class LockdownInstallationClient {
         case completed
         case failed(reason: String)
     }
+
+    /// 轻量配对保活 / 体检的结果。只有设备明确返回 InvalidHostID 才判定凭证失效。
+    public enum PairingSessionValidation: Equatable {
+        case valid
+        case invalidHostID
+        case unreachable(String)
+        case failed(String)
+    }
     
     /// 检查配对文件与本地安装环境是否满足要求
     public func isReadyForLocalInstallation(pairingFile: PairingFile?) -> (ready: Bool, message: String) {
@@ -42,6 +54,90 @@ public final class LockdownInstallationClient {
         }
         
         return (true, "配对文件就绪 (UDID: \(String(pairing.udid.prefix(8)))...)")
+    }
+
+    /// 向 lockdownd 执行一次最小化的 QueryType → StartSession → 双向 TLS → StopSession。
+    /// 成功的会话会刷新设备端配对记录的最近使用时间，避免 iOS 将超过 30 天未使用的
+    /// Lockdown 配对记录回收；同时可提前发现 InvalidHostID，而不是等到安装时才失败。
+    public func validatePairingSession(pairingFile: PairingFile) async -> PairingSessionValidation {
+        await withCheckedContinuation { continuation in
+            workQueue.async {
+                continuation.resume(returning: self.validatePairingSessionSync(pairingFile))
+            }
+        }
+    }
+
+    private func validatePairingSessionSync(_ pairingFile: PairingFile) -> PairingSessionValidation {
+        do {
+            let (hostCert, hostKey) = try extractHostCredentials(from: pairingFile)
+            guard let hostID = pairingFile.hostID, !hostID.isEmpty else {
+                return .failed("配对文件缺少 HostID")
+            }
+            let targetHost = try discoverActiveHostSync()
+            let conn = try LockdownConnection(host: targetHost, port: 62078)
+            defer { conn.close() }
+
+            let queryResp = try conn.sendReceivePlist([
+                "Request": "QueryType",
+                "Label": "GnoixPairingKeepalive"
+            ], timeout: 8.0)
+            guard queryResp["Type"] as? String == "com.apple.mobile.lockdown" else {
+                return .unreachable("QueryType 返回了非 lockdownd 响应")
+            }
+
+            var request: [String: Any] = [
+                "Request": "StartSession",
+                "HostID": hostID,
+                "Label": "GnoixPairingKeepalive"
+            ]
+            if let systemBUID = pairingFile.systemBUID, !systemBUID.isEmpty {
+                request["SystemBUID"] = systemBUID
+            }
+            let response = try conn.sendReceivePlist(request, timeout: 10.0)
+            if let error = response["Error"] as? String, !error.isEmpty {
+                if Self.isInvalidHostIDMessage(error) { return .invalidHostID }
+                return .failed("StartSession 被拒: \(error)")
+            }
+
+            let sessionID = response["SessionID"] as? String ?? ""
+            let enableSSL = (response["EnableSessionSSL"] as? Bool)
+                ?? (response["EnableServiceSSL"] as? Bool)
+                ?? true
+            if enableSSL {
+                try conn.upgradeToTLS(hostCert: hostCert, hostKey: hostKey)
+            }
+            // StartSession 已成功即算一次真实使用；再读一次受保护字段确认双向 TLS 确实可用。
+            let valueResp = try conn.sendReceivePlist([
+                "Request": "GetValue",
+                "Key": "DeviceName",
+                "Label": "GnoixPairingKeepalive"
+            ], timeout: 8.0)
+            if let error = valueResp["Error"] as? String, !error.isEmpty {
+                if Self.isInvalidHostIDMessage(error) { return .invalidHostID }
+                return .failed("会话内读取失败: \(error)")
+            }
+            if !sessionID.isEmpty {
+                _ = try? conn.sendReceivePlist([
+                    "Request": "StopSession",
+                    "SessionID": sessionID,
+                    "Label": "GnoixPairingKeepalive"
+                ], timeout: 4.0)
+            }
+            return .valid
+        } catch {
+            let message = error.localizedDescription
+            if Self.isInvalidHostIDMessage(message) { return .invalidHostID }
+            let ns = error as NSError
+            if ns.domain == "LockdownInstallationClient" && ns.code == 7 {
+                return .unreachable(message)
+            }
+            return .failed(message)
+        }
+    }
+
+    private static func isInvalidHostIDMessage(_ message: String) -> Bool {
+        let lower = message.lowercased()
+        return lower.contains("invalidhostid") || lower.contains("invalid host id")
     }
     
     /// 执行应用签名后的本地安装流程
@@ -62,6 +158,7 @@ public final class LockdownInstallationClient {
                     )
                     continuation.resume()
                 } catch {
+                    NSLog("[LockdownClient] installSignedApp 失败: %@", error.localizedDescription)
                     continuation.resume(throwing: error)
                 }
             }
@@ -110,6 +207,7 @@ public final class LockdownInstallationClient {
         
         // 3. 连接 Lockdown 守护进程 (端口 62078)
         let lockdownConn = try LockdownConnection(host: targetHost, port: 62078)
+        var currentStage = "初始化"
         var activeSessionID: String? = nil
         defer {
             if let sid = activeSessionID {
@@ -121,169 +219,188 @@ public final class LockdownInstallationClient {
             }
             lockdownConn.close()
         }
-        
-        onProgress(.authenticating)
-        
-        // 发送 QueryType 握手
-        lockdownConn.currentStage = "发送 QueryType"
-        let queryTypeResp = try lockdownConn.sendReceivePlist([
-            "Request": "QueryType",
-            "Label": "Gnoix"
-        ])
-        guard queryTypeResp["Type"] as? String == "com.apple.mobile.lockdown" else {
-            let err = "设备 Lockdown 响应异常: \(queryTypeResp)"
-            onProgress(.failed(reason: err))
-            throw NSError(domain: "LockdownInstallationClient", code: 2, userInfo: [NSLocalizedDescriptionKey: err])
-        }
-        
-        // 发送 StartSession 请求
-        lockdownConn.currentStage = "发送 StartSession 握手"
-        let hostID = pairingFile.hostID ?? UUID().uuidString
-        let systemBUID = pairingFile.systemBUID ?? ""
-        var startSessionReq: [String: Any] = [
-            "Request": "StartSession",
-            "HostID": hostID,
-            "Label": "Gnoix"
-        ]
-        if !systemBUID.isEmpty {
-            startSessionReq["SystemBUID"] = systemBUID
-        }
-        
-        let startSessionResp = try lockdownConn.sendReceivePlist(startSessionReq)
-        if let errMsg = startSessionResp["Error"] as? String {
-            let userDesc = "配对授权失败 (\(errMsg))。请确认配对文件与当前设备匹配且未在系统中解除信任。"
-            onProgress(.failed(reason: userDesc))
-            throw NSError(domain: "LockdownInstallationClient", code: 3, userInfo: [NSLocalizedDescriptionKey: userDesc])
-        }
-        let sessionID = startSessionResp["SessionID"] as? String ?? ""
-        let sessionResult = startSessionResp["Result"] as? String
-        if sessionID.isEmpty && sessionResult != "Success" {
-            let userDesc = "配对授权失败 (设备未返回 SessionID: \(startSessionResp))。请确认配对文件与当前设备匹配且未在系统中解除信任。"
-            onProgress(.failed(reason: userDesc))
-            throw NSError(domain: "LockdownInstallationClient", code: 3, userInfo: [NSLocalizedDescriptionKey: userDesc])
-        }
-        if !sessionID.isEmpty {
-            activeSessionID = sessionID
-        }
-        
-        let enableSSL = (startSessionResp["EnableSessionSSL"] as? Bool) ?? (startSessionResp["EnableServiceSSL"] as? Bool) ?? true
-        if enableSSL {
-            lockdownConn.currentStage = "升级 OpenSSL TLS 双向加密"
-            try lockdownConn.upgradeToTLS(hostCert: hostCert, hostKey: hostKey)
-        }
-        
-        // 4. 启动 AFC 服务 (用于上传 IPA 至暂存区)
-        lockdownConn.currentStage = "启动 com.apple.afc 服务"
-        let afcServiceResp = try lockdownConn.sendReceivePlist([
-            "Request": "StartService",
-            "Service": "com.apple.afc",
-            "Label": "Gnoix"
-        ])
-        guard let afcPort = afcServiceResp["Port"] as? Int else {
-            let err = "无法启动 com.apple.afc 服务: \(afcServiceResp)"
-            onProgress(.failed(reason: err))
-            throw NSError(domain: "LockdownInstallationClient", code: 4, userInfo: [NSLocalizedDescriptionKey: err])
-        }
-        let afcEnableSSL = afcServiceResp["EnableServiceSSL"] as? Bool ?? false
-        
-        // 5. 连接 AFC 并将 IPA 上传至 PublicStaging
-        let afcConn = try LockdownConnection(host: targetHost, port: afcPort)
-        defer { afcConn.close() }
-        if afcEnableSSL {
-            afcConn.currentStage = "AFC 升级 OpenSSL TLS"
-            try afcConn.upgradeToTLS(hostCert: hostCert, hostKey: hostKey)
-        }
-        
-        let remoteStagingDir = "PublicStaging"
-        let remotePackageName = "\(remoteStagingDir)/gnoix_staging.ipa"
-        
-        try uploadIPAViaAFC(
-            connection: afcConn,
-            localPackageURL: packageURL,
-            stagingDir: remoteStagingDir,
-            remotePath: remotePackageName
-        ) { progress in
-            onProgress(.uploadingPackage(progress: progress))
-        }
-        afcConn.close()
-        
-        // 6. 启动 com.apple.mobile.installation_proxy 服务
-        lockdownConn.currentStage = "启动 com.apple.mobile.installation_proxy 服务"
-        let installServiceResp = try lockdownConn.sendReceivePlist([
-            "Request": "StartService",
-            "Service": "com.apple.mobile.installation_proxy",
-            "Label": "Gnoix"
-        ])
-        guard let installPort = installServiceResp["Port"] as? Int else {
-            let err = "无法启动 com.apple.mobile.installation_proxy: \(installServiceResp)"
-            onProgress(.failed(reason: err))
-            throw NSError(domain: "LockdownInstallationClient", code: 5, userInfo: [NSLocalizedDescriptionKey: err])
-        }
-        let installEnableSSL = installServiceResp["EnableServiceSSL"] as? Bool ?? false
-        
-        // 7. 连接 installation_proxy 并下发标准 Developer 安装指令
-        let installConn = try LockdownConnection(host: targetHost, port: installPort)
-        defer { installConn.close() }
-        if installEnableSSL {
-            installConn.currentStage = "installation_proxy 升级 OpenSSL TLS"
-            try installConn.upgradeToTLS(hostCert: hostCert, hostKey: hostKey)
-        }
-        
-        let installCommand: [String: Any] = [
-            "Command": "Install",
-            "PackagePath": remotePackageName,
-            "ClientOptions": [
-                "PackageType": "Developer"
-            ]
-        ]
-        
-        installConn.currentStage = "发送 installation_proxy Install 指令"
-        try installConn.sendPlist(installCommand, attachLabel: false)
-        
-        if isHostApp {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                UIControl().sendAction(NSSelectorFromString("suspend"), to: UIApplication.shared, for: nil)
-                UIApplication.shared.perform(NSSelectorFromString("suspend"))
+
+        do {
+            onProgress(.authenticating)
+
+            // 发送 QueryType 握手
+            currentStage = "发送 QueryType"
+            lockdownConn.currentStage = currentStage
+            let queryTypeResp = try lockdownConn.sendReceivePlist([
+                "Request": "QueryType",
+                "Label": "Gnoix"
+            ])
+            guard queryTypeResp["Type"] as? String == "com.apple.mobile.lockdown" else {
+                let err = "设备 Lockdown 响应异常: \(queryTypeResp)"
+                onProgress(.failed(reason: err))
+                throw NSError(domain: "LockdownInstallationClient", code: 2, userInfo: [NSLocalizedDescriptionKey: err])
             }
-        }
-        
-        // 持续读取安装状态与进度反馈
-        var installFinished = false
-        var maxPercent: Double = 0
-        while !installFinished {
-            let statusResp: [String: Any]
-            do {
-                statusResp = try installConn.receivePlist(timeout: 120.0)
-            } catch {
-                if maxPercent >= 70.0 {
-                    NSLog("[LockdownInstallationClient] 🎉 安装进度已达 %.0f%% 且通道结束，判定安装完成", maxPercent)
+
+            // 发送 StartSession 请求
+            currentStage = "发送 StartSession 握手"
+            lockdownConn.currentStage = currentStage
+            let hostID = pairingFile.hostID ?? UUID().uuidString
+            let systemBUID = pairingFile.systemBUID ?? ""
+            var startSessionReq: [String: Any] = [
+                "Request": "StartSession",
+                "HostID": hostID,
+                "Label": "Gnoix"
+            ]
+            if !systemBUID.isEmpty {
+                startSessionReq["SystemBUID"] = systemBUID
+            }
+
+            let startSessionResp = try lockdownConn.sendReceivePlist(startSessionReq)
+            if let errMsg = startSessionResp["Error"] as? String {
+                let userDesc = "配对授权失败 (\(errMsg))。请确认配对文件与当前设备匹配且未在系统中解除信任。"
+                onProgress(.failed(reason: userDesc))
+                throw NSError(domain: "LockdownInstallationClient", code: 3, userInfo: [NSLocalizedDescriptionKey: userDesc])
+            }
+            let sessionID = startSessionResp["SessionID"] as? String ?? ""
+            let sessionResult = startSessionResp["Result"] as? String
+            if sessionID.isEmpty && sessionResult != "Success" {
+                let userDesc = "配对授权失败 (设备未返回 SessionID: \(startSessionResp))。请确认配对文件与当前设备匹配且未在系统中解除信任。"
+                onProgress(.failed(reason: userDesc))
+                throw NSError(domain: "LockdownInstallationClient", code: 3, userInfo: [NSLocalizedDescriptionKey: userDesc])
+            }
+            if !sessionID.isEmpty {
+                activeSessionID = sessionID
+            }
+
+            let enableSSL = (startSessionResp["EnableSessionSSL"] as? Bool) ?? (startSessionResp["EnableServiceSSL"] as? Bool) ?? true
+            if enableSSL {
+                currentStage = "升级 OpenSSL TLS 双向加密"
+                lockdownConn.currentStage = currentStage
+                try lockdownConn.upgradeToTLS(hostCert: hostCert, hostKey: hostKey)
+            }
+
+            // 4. 启动 AFC 服务 (用于上传 IPA 至暂存区)
+            currentStage = "启动 com.apple.afc 服务"
+            lockdownConn.currentStage = currentStage
+            let afcServiceResp = try lockdownConn.sendReceivePlist([
+                "Request": "StartService",
+                "Service": "com.apple.afc",
+                "Label": "Gnoix"
+            ])
+            guard let afcPort = afcServiceResp["Port"] as? Int else {
+                let err = "无法启动 com.apple.afc 服务: \(afcServiceResp)"
+                onProgress(.failed(reason: err))
+                throw NSError(domain: "LockdownInstallationClient", code: 4, userInfo: [NSLocalizedDescriptionKey: err])
+            }
+            let afcEnableSSL = afcServiceResp["EnableServiceSSL"] as? Bool ?? false
+
+            // 5. 连接 AFC 并将 IPA 上传至 PublicStaging
+            currentStage = "连接 AFC 服务"
+            let afcConn = try LockdownConnection(host: targetHost, port: afcPort)
+            defer { afcConn.close() }
+            if afcEnableSSL {
+                currentStage = "AFC 升级 OpenSSL TLS"
+                afcConn.currentStage = currentStage
+                try afcConn.upgradeToTLS(hostCert: hostCert, hostKey: hostKey)
+            }
+
+            let remoteStagingDir = "PublicStaging"
+            let remotePackageName = "\(remoteStagingDir)/gnoix_staging.ipa"
+
+            currentStage = "AFC 上传 IPA"
+            try uploadIPAViaAFC(
+                connection: afcConn,
+                localPackageURL: packageURL,
+                stagingDir: remoteStagingDir,
+                remotePath: remotePackageName
+            ) { progress in
+                onProgress(.uploadingPackage(progress: progress))
+            }
+            afcConn.close()
+
+            // 6. 启动 com.apple.mobile.installation_proxy 服务
+            currentStage = "启动 com.apple.mobile.installation_proxy 服务"
+            lockdownConn.currentStage = currentStage
+            let installServiceResp = try lockdownConn.sendReceivePlist([
+                "Request": "StartService",
+                "Service": "com.apple.mobile.installation_proxy",
+                "Label": "Gnoix"
+            ])
+            guard let installPort = installServiceResp["Port"] as? Int else {
+                let err = "无法启动 com.apple.mobile.installation_proxy: \(installServiceResp)"
+                onProgress(.failed(reason: err))
+                throw NSError(domain: "LockdownInstallationClient", code: 5, userInfo: [NSLocalizedDescriptionKey: err])
+            }
+            let installEnableSSL = installServiceResp["EnableServiceSSL"] as? Bool ?? false
+
+            // 7. 连接 installation_proxy 并下发标准 Developer 安装指令
+            currentStage = "连接 installation_proxy 服务"
+            let installConn = try LockdownConnection(host: targetHost, port: installPort)
+            defer { installConn.close() }
+            if installEnableSSL {
+                currentStage = "installation_proxy 升级 OpenSSL TLS"
+                installConn.currentStage = currentStage
+                try installConn.upgradeToTLS(hostCert: hostCert, hostKey: hostKey)
+            }
+
+            let installCommand: [String: Any] = [
+                "Command": "Install",
+                "PackagePath": remotePackageName,
+                "ClientOptions": [
+                    "PackageType": "Developer"
+                ]
+            ]
+
+            currentStage = "发送 installation_proxy Install 指令"
+            installConn.currentStage = currentStage
+            try installConn.sendPlist(installCommand, attachLabel: false)
+
+            // 宿主自身覆盖安装自动退后台；非宿主若进度长时间无回调也由看门狗兜底（此处以 maxPercent 是否推进判断）
+            let percentBox = LockdownInstallProgressBox()
+            GnoixInstallBackgroundHelper.scheduleAutoBackground(
+                isHostApp: isHostApp,
+                monitorStall: true,
+                progressProvider: { percentBox.maxPercent > 0 ? 1 : 0 }
+            )
+
+            // 持续读取安装状态与进度反馈
+            currentStage = "读取 installation_proxy 安装进度"
+            var installFinished = false
+            var maxPercent: Double = 0
+            while !installFinished {
+                let statusResp: [String: Any]
+                do {
+                    statusResp = try installConn.receivePlist(timeout: 120.0)
+                } catch {
+                    if maxPercent >= 70.0 {
+                        NSLog("[LockdownInstallationClient] 🎉 安装进度已达 %.0f%% 且通道结束，判定安装完成", maxPercent)
+                        installFinished = true
+                        onProgress(.installing(status: "已完成写入 SpringBoard", progress: 1.0))
+                        break
+                    }
+                    throw error
+                }
+
+                if let error = statusResp["Error"] as? String {
+                    let desc = statusResp["ErrorDescription"] as? String ?? error
+                    let failMsg = "系统安装服务报错: \(desc)"
+                    onProgress(.failed(reason: failMsg))
+                    throw NSError(domain: "LockdownInstallationClient", code: 6, userInfo: [NSLocalizedDescriptionKey: failMsg])
+                }
+
+                let status = statusResp["Status"] as? String ?? "正在写入..."
+                let percent = (statusResp["PercentComplete"] as? Double) ?? (Double(statusResp["PercentComplete"] as? Int ?? 0))
+                maxPercent = max(maxPercent, percent)
+                let normalizedPercent = max(0.0, min(1.0, percent / 100.0))
+                percentBox.maxPercent = maxPercent
+
+                if status == "Complete" {
                     installFinished = true
                     onProgress(.installing(status: "已完成写入 SpringBoard", progress: 1.0))
-                    break
+                } else {
+                    onProgress(.installing(status: status, progress: normalizedPercent))
                 }
-                throw error
             }
-            
-            if let error = statusResp["Error"] as? String {
-                let desc = statusResp["ErrorDescription"] as? String ?? error
-                let failMsg = "系统安装服务报错: \(desc)"
-                onProgress(.failed(reason: failMsg))
-                throw NSError(domain: "LockdownInstallationClient", code: 6, userInfo: [NSLocalizedDescriptionKey: failMsg])
-            }
-            
-            let status = statusResp["Status"] as? String ?? "正在写入..."
-            let percent = (statusResp["PercentComplete"] as? Double) ?? (Double(statusResp["PercentComplete"] as? Int ?? 0))
-            maxPercent = max(maxPercent, percent)
-            let normalizedPercent = max(0.0, min(1.0, percent / 100.0))
-            
-            if status == "Complete" {
-                installFinished = true
-                onProgress(.installing(status: "已完成写入 SpringBoard", progress: 1.0))
-            } else {
-                onProgress(.installing(status: status, progress: normalizedPercent))
-            }
+        } catch {
+            NSLog("[LockdownClient] 阶段 [%@] 失败 (host=%@): %@", currentStage, targetHost, error.localizedDescription)
+            throw error
         }
-        
+
         onProgress(.completed)
     }
     
@@ -298,6 +415,7 @@ public final class LockdownInstallationClient {
                     try installProvisioningProfileSync(profileData: profileData, pairingFile: pairingFile)
                     continuation.resume()
                 } catch {
+                    NSLog("[LockdownClient] installProvisioningProfile 失败: %@", error.localizedDescription)
                     continuation.resume(throwing: error)
                 }
             }
@@ -404,8 +522,13 @@ public final class LockdownInstallationClient {
     private func discoverActiveHostSync() throws -> String {
         // 收集候选 IP 列表
         var candidates: [String] = []
-        
-        // 1. 回环 VPN 常用网关 (优先级最高，SideStore/WireGuard 典型地址)
+
+        // 0. 免 VPN 本机直连（IPv4-mapped IPv6 ::ffff:<en0/bridge100>）优先级最高
+        for entry in NetworkInterface.directLockdownCandidates() {
+            candidates.append("::ffff:\(entry.address)")
+        }
+
+        // 1. 回环 VPN 常用网关 (SideStore/WireGuard 典型地址)
         candidates.append("10.7.0.1")
         candidates.append("10.8.0.1")
         
@@ -494,7 +617,7 @@ public final class LockdownInstallationClient {
     
     private func canConnectPOSIX(host: String, port: Int, timeoutSeconds: Double) -> (Bool, String) {
         var hints = addrinfo()
-        hints.ai_family = AF_INET
+        hints.ai_family = AF_UNSPEC
         hints.ai_socktype = SOCK_STREAM
         
         var servinfo: UnsafeMutablePointer<addrinfo>?

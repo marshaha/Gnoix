@@ -13,6 +13,106 @@
 #import <UIKit/UIKit.h>
 #import <fcntl.h>
 #import <unistd.h>
+#import <dlfcn.h>
+#import <execinfo.h>
+#import <signal.h>
+#import <mach/mach.h>
+#import <sys/ucontext.h>
+#import <mach-o/dyld.h>
+#import <pthread.h>
+#include <stdbool.h>
+#include <sys/clonefile.h>
+#include <sys/stat.h>
+
+// MARK: - 客态主线程同步派发主队列兼容保护
+// 部分大型 App（如美图秀秀）在 dyld 执行静态初始化器期间会在主线程同步派发到主队列；
+// 在 LiveProcess 扩展里主线程已由扩展回调持有主队列，libdispatch 会直接触发
+// “BUG IN CLIENT OF LIBDISPATCH: dispatch_sync called on queue already owned by current thread”
+// 的 SIGTRAP 闪退（经典单开在部分场景也会遇到）。
+// 主线程同步投递到主队列的语义本就是“立即在当前线程执行 block”，这里改为就地执行；
+// 其他队列/线程保持原生派发。使用 litehook 全局重绑定，确保后续 dlopen 的客态主程序
+// （MTXX 等）在 dyld 初始化阶段也能命中此保护，而不是依赖对主可执行文件无效的 __interpose。
+typedef void (*GnoixLitehookRebindSymbolFn)(const void *targetHeader, void *replacee, void *replacement, bool (*exceptionFilter)(const void *header));
+
+static void gnoix_guest_dispatch_invoke_block(void *context) {
+    dispatch_block_t block = (__bridge dispatch_block_t)context;
+    if (block) block();
+}
+
+static BOOL gnoix_guest_should_inline_main_queue(dispatch_queue_t queue) {
+    return queue == dispatch_get_main_queue() && pthread_main_np() != 0;
+}
+
+static void gnoix_guest_dispatch_sync(dispatch_queue_t queue, dispatch_block_t block) {
+    if (!block) return;
+    if (gnoix_guest_should_inline_main_queue(queue)) {
+        block();
+        return;
+    }
+    dispatch_sync_f(queue, (__bridge void *)block, gnoix_guest_dispatch_invoke_block);
+}
+
+static void gnoix_guest_dispatch_sync_f(dispatch_queue_t queue, void *context, dispatch_function_t work) {
+    if (!work) return;
+    if (gnoix_guest_should_inline_main_queue(queue)) {
+        work(context);
+        return;
+    }
+    dispatch_sync_f(queue, context, work);
+}
+
+static void gnoix_guest_dispatch_barrier_sync(dispatch_queue_t queue, dispatch_block_t block) {
+    if (!block) return;
+    if (gnoix_guest_should_inline_main_queue(queue)) {
+        block();
+        return;
+    }
+    dispatch_barrier_sync_f(queue, (__bridge void *)block, gnoix_guest_dispatch_invoke_block);
+}
+
+static void gnoix_guest_dispatch_barrier_sync_f(dispatch_queue_t queue, void *context, dispatch_function_t work) {
+    if (!work) return;
+    if (gnoix_guest_should_inline_main_queue(queue)) {
+        work(context);
+        return;
+    }
+    dispatch_barrier_sync_f(queue, context, work);
+}
+
+static void gnoix_guest_dispatch_async_and_wait(dispatch_queue_t queue, dispatch_block_t block) {
+    if (!block) return;
+    if (gnoix_guest_should_inline_main_queue(queue)) {
+        block();
+        return;
+    }
+    dispatch_async_and_wait_f(queue, (__bridge void *)block, gnoix_guest_dispatch_invoke_block);
+}
+
+static void gnoix_guest_dispatch_async_and_wait_f(dispatch_queue_t queue, void *context, dispatch_function_t work) {
+    if (!work) return;
+    if (gnoix_guest_should_inline_main_queue(queue)) {
+        work(context);
+        return;
+    }
+    dispatch_async_and_wait_f(queue, context, work);
+}
+
+static BOOL gnoix_guest_install_dispatch_sync_guard(GnoixLitehookRebindSymbolFn rebind) {
+    static BOOL sInstalled = NO;
+    if (sInstalled) return YES;
+    if (!rebind) return NO;
+    sInstalled = YES;
+    rebind(NULL, (void *)dispatch_sync, (void *)gnoix_guest_dispatch_sync, NULL);
+    rebind(NULL, (void *)dispatch_sync_f, (void *)gnoix_guest_dispatch_sync_f, NULL);
+    rebind(NULL, (void *)dispatch_barrier_sync, (void *)gnoix_guest_dispatch_barrier_sync, NULL);
+    rebind(NULL, (void *)dispatch_barrier_sync_f, (void *)gnoix_guest_dispatch_barrier_sync_f, NULL);
+#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 140000
+    rebind(NULL, (void *)dispatch_async_and_wait, (void *)gnoix_guest_dispatch_async_and_wait, NULL);
+    rebind(NULL, (void *)dispatch_async_and_wait_f, (void *)gnoix_guest_dispatch_async_and_wait_f, NULL);
+#endif
+    return YES;
+}
+
 
 extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 #ifndef CS_OPS_STATUS
@@ -21,6 +121,13 @@ extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 #ifndef CS_DEBUGGED
 #define CS_DEBUGGED 0x10000000
 #endif
+
+static BOOL g_lpHasTXM = NO;
+
+__attribute__((used, visibility("default")))
+bool DeviceHasTXM(void) {
+    return g_lpHasTXM ? true : false;
+}
 
 static BOOL GnoixGuestIsJITEnabled(void) {
     uint32_t flags = 0;
@@ -133,13 +240,42 @@ static void GnoixGuestLoadTweakPath(NSString *path, NSMutableArray<NSDictionary 
                       handle ? @"" : [NSString stringWithFormat:@" (%@)", error]);
 }
 
+static BOOL GnoixGuestFolderHasTweak(NSString *folder, BOOL recursive) {
+    if (![folder isKindOfClass:[NSString class]] || folder.length == 0) return NO;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    BOOL isDir = NO;
+    if (![fm fileExistsAtPath:folder isDirectory:&isDir] || !isDir) return NO;
+    NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:folder error:nil];
+    for (NSString *name in items) {
+        if (name.length == 0 || [name hasPrefix:@"."]) continue;
+        NSString *lower = name.lowercaseString;
+        if ([lower hasSuffix:@".disabled"]) continue;
+        NSString *full = [folder stringByAppendingPathComponent:name];
+        BOOL childIsDir = NO;
+        if (![fm fileExistsAtPath:full isDirectory:&childIsDir]) continue;
+        if (childIsDir) {
+            if ([lower hasSuffix:@".framework"]) {
+                if ([lower isEqualToString:@"cydiasubstrate.framework"] || [lower isEqualToString:@"tweakloader.framework"]) continue;
+                return YES;
+            }
+            if (recursive && GnoixGuestFolderHasTweak(full, YES)) return YES;
+            continue;
+        }
+        if ([lower isEqualToString:@"tweakloader.dylib"] || [lower isEqualToString:@"gnoixtweakloader.dylib"] ||
+            [lower isEqualToString:@"lcswitcher.dylib"] || [lower isEqualToString:@"testjitless.dylib"] ||
+            [lower isEqualToString:@"zsign.dylib"]) continue;
+        if ([lower hasSuffix:@".dylib"]) return YES;
+    }
+    return NO;
+}
+
 static void GnoixGuestLoadAllTweaks(NSDictionary *appInfo) {
     static BOOL sLoaded = NO;
     if (sLoaded) return;
     sLoaded = YES;
 
-    // 安全模式（dontLoadTweakLoader）下不加载任何第三方插件，与单开模式保持一致
-    if ([appInfo[@"dontLoadTweakLoader"] boolValue]) {
+    // 安全模式下不加载任何第三方插件，与单开模式保持一致
+    if ([appInfo[@"dontLoadTweakLoader"] boolValue] || [appInfo[@"GnoixUserSafeMode"] boolValue]) {
         GnoixGuestBootLog(@"ℹ️ 安全模式已开启，跳过多任务插件加载");
         return;
     }
@@ -150,6 +286,34 @@ static void GnoixGuestLoadAllTweaks(NSDictionary *appInfo) {
     const char *homeC = getenv("LC_HOME_PATH");
     NSString *home = homeC ? @(homeC) : nil;
     NSString *docs = home.length > 0 ? [home stringByAppendingPathComponent:@"Documents"] : nil;
+
+    // 先快速判断本应用是否存在任何实际启用的插件；零插件时直接返回，
+    // 避免无条件预载 CydiaSubstrate 污染 Swift/ObjC 运行时（对齐官方 TweakLoader 的行为）。
+    BOOL hasAnyTweak = NO;
+    if (docs.length > 0) {
+        hasAnyTweak = GnoixGuestFolderHasTweak([docs stringByAppendingPathComponent:@"Tweaks"], NO) ||
+                      GnoixGuestFolderHasTweak([docs stringByAppendingPathComponent:@"LiveContainer/Tweaks"], NO);
+    }
+    if (!hasAnyTweak) {
+        id rawFolder = appInfo[@"LCTweakFolder"];
+        if ([rawFolder isKindOfClass:[NSString class]] && [(NSString *)rawFolder length] > 0) {
+            NSString *folder = (NSString *)rawFolder;
+            if (!folder.isAbsolutePath && docs.length > 0) {
+                folder = [docs stringByAppendingPathComponent:[@"Tweaks" stringByAppendingPathComponent:folder]];
+            }
+            if (GnoixGuestFolderHasTweak(folder, YES)) hasAnyTweak = YES;
+        }
+    }
+    if (!hasAnyTweak) {
+        id sharedListCheck = appInfo[@"GnoixSharedTweaks"];
+        if ([sharedListCheck isKindOfClass:[NSArray class]] && [(NSArray *)sharedListCheck count] > 0) {
+            hasAnyTweak = YES;
+        }
+    }
+    if (!hasAnyTweak) {
+        GnoixGuestBootLog(@"ℹ️ 未发现已启用插件，跳过 CydiaSubstrate/插件加载");
+        return;
+    }
 
     // 0. CydiaSubstrate（插件 Hook 依赖）
     NSString *hostAppPath = [[[NSBundle mainBundle].bundlePath stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
@@ -207,7 +371,7 @@ static void GnoixGuestLoadAllTweaks(NSDictionary *appInfo) {
     NSString *dataUUID = appInfo[@"LCDataUUID"];
     if (docs.length > 0 && dataUUID.length > 0) {
         NSString *reportPath = [[docs stringByAppendingPathComponent:@"Data/Application"]
-                                stringByAppendingPathComponent:[dataUUID stringByAppendingString:@".gnoix_tweak_load_report.plist"]];
+                                stringByAppendingPathComponent:[dataUUID stringByAppendingPathComponent:@".gnoix_tweak_load_report.plist"]];
         [[NSFileManager defaultManager] createDirectoryAtPath:[reportPath stringByDeletingLastPathComponent]
                                   withIntermediateDirectories:YES attributes:nil error:nil];
         [report writeToFile:reportPath atomically:YES];
@@ -430,6 +594,394 @@ static void GnoixSnapshotInstallResponder(NSDictionary *appInfo, NSString *lcHom
     GnoixGuestBootLog(@"📸 静态快照响应已就绪 key=%@", gGnoixSnapshotKey);
 }
 
+// MARK: - 多任务客态转屏请求桥接（客态 UI 请求 → 宿主统一旋转状态机）
+//
+// 多任务子进程是远端 FBScene，宿主 UIWindowScene 才拥有真实屏幕方向。
+// 视频 App 点全屏时可能通过以下任一方式请求横竖屏：
+//   1. UIViewController -setNeedsUpdateOfSupportedInterfaceOrientations / present / dismiss
+//   2. +[UIViewController attemptRotationToDeviceOrientation]
+//   3. -[UIWindowScene requestGeometryUpdateWithPreferences:errorHandler:]
+//   4. 旧 API：-[UIDevice setValue:forKey:@"orientation"] / setOrientation: / UIApplication setStatusBarOrientation:
+// 这里统一捕获后写入宿主 Documents/MultitaskControl/<dataUUID>.orientation，
+// 再以 Darwin 通知唤醒宿主 LCMultitaskSceneViewController 交给现有旋转状态机处理。
+
+static NSString *g_guestOrientationControlDirectory = nil;
+static NSString *g_guestOrientationControlKey = nil;
+static UIInterfaceOrientation g_guestLastRequestedOrientation = UIInterfaceOrientationUnknown;
+static CFAbsoluteTime g_guestLastOrientationRequestTime = 0;
+static BOOL g_guestOrientationHooksInstalled = NO;
+
+static BOOL gnoix_guest_is_valid_orientation(UIInterfaceOrientation orientation) {
+    return orientation == UIInterfaceOrientationPortrait ||
+           orientation == UIInterfaceOrientationPortraitUpsideDown ||
+           orientation == UIInterfaceOrientationLandscapeLeft ||
+           orientation == UIInterfaceOrientationLandscapeRight;
+}
+
+static void gnoix_guest_send_orientation_request(UIInterfaceOrientation orientation, NSString *source) {
+    if (!gnoix_guest_is_valid_orientation(orientation)) return;
+    if (orientation == UIInterfaceOrientationPortraitUpsideDown) orientation = UIInterfaceOrientationPortrait;
+    if (g_guestOrientationControlDirectory.length == 0 || g_guestOrientationControlKey.length == 0) return;
+
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    // 同方向 0.9 秒内去重：全屏切换时 UIKit 常会连续上报多次相同请求。
+    if (orientation == g_guestLastRequestedOrientation &&
+        now - g_guestLastOrientationRequestTime < 0.9) {
+        return;
+    }
+    g_guestLastRequestedOrientation = orientation;
+    g_guestLastOrientationRequestTime = now;
+
+    NSDictionary *payload = @{
+        @"orientation": @((NSInteger)orientation),
+        @"timestamp": @(now),
+        @"source": source ?: @"guest"
+    };
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:payload
+                                                               format:NSPropertyListXMLFormat_v1_0
+                                                              options:0
+                                                                error:nil];
+    if (!data) return;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm createDirectoryAtPath:g_guestOrientationControlDirectory
+  withIntermediateDirectories:YES
+                   attributes:nil
+                        error:nil];
+    NSString *fileName = [g_guestOrientationControlKey stringByAppendingString:@".orientation"];
+    NSString *path = [g_guestOrientationControlDirectory stringByAppendingPathComponent:fileName];
+    if (![data writeToFile:path atomically:YES]) return;
+
+    NSString *notifyName = [@"cn.oily.gnoix.multitask.sysctrl." stringByAppendingString:g_guestOrientationControlKey];
+    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                                         (__bridge CFStringRef)notifyName,
+                                         NULL,
+                                         NULL,
+                                         true);
+    GnoixGuestBootLog(@"🧭 [多任务方向] 客态请求 %@ (orientation=%ld, source=%@)",
+                      UIInterfaceOrientationIsLandscape(orientation) ? @"横屏" : @"竖屏",
+                      (long)orientation, source ?: @"guest");
+}
+
+static BOOL gnoix_guest_is_system_overlay_vc(UIViewController *vc) {
+    if (!vc) return YES;
+    NSString *className = NSStringFromClass([vc class]);
+    NSArray<NSString *> *blocked = @[
+        @"UIAlertController", @"_UIAlert", @"UIInputWindowController", @"UIKeyboard",
+        @"UISystemInputAssistant", @"_UIContextMenu", @"UIActivityViewController",
+        @"UIDocumentPicker", @"UISystemAlert", @"UITextEffectsWindow"
+    ];
+    for (NSString *fragment in blocked) {
+        if ([className containsString:fragment]) return YES;
+    }
+    return NO;
+}
+
+static UIViewController *gnoix_guest_top_view_controller(void) {
+    @try {
+        UIWindow *window = GnoixSnapshotBestWindow();
+        UIViewController *vc = window.rootViewController;
+        if (!vc) return nil;
+        while (vc.presentedViewController) {
+            if (gnoix_guest_is_system_overlay_vc(vc.presentedViewController)) return nil;
+            vc = vc.presentedViewController;
+        }
+        if (gnoix_guest_is_system_overlay_vc(vc)) return nil;
+        return vc;
+    } @catch (__unused NSException *e) {
+        return nil;
+    }
+}
+
+static void gnoix_guest_handle_vc_orientation_mask(UIInterfaceOrientationMask mask, NSString *source) {
+    if (mask == 0) return;
+    BOOL hasLandscape = (mask & (UIInterfaceOrientationMaskLandscapeLeft | UIInterfaceOrientationMaskLandscapeRight)) != 0;
+    BOOL hasPortrait = (mask & (UIInterfaceOrientationMaskPortrait | UIInterfaceOrientationMaskPortraitUpsideDown)) != 0;
+    if (hasLandscape && !hasPortrait) {
+        UIInterfaceOrientation target = (mask & UIInterfaceOrientationMaskLandscapeRight)
+            ? UIInterfaceOrientationLandscapeRight
+            : UIInterfaceOrientationLandscapeLeft;
+        gnoix_guest_send_orientation_request(target, source);
+    } else if (hasPortrait && UIInterfaceOrientationIsLandscape(g_guestLastRequestedOrientation)) {
+        // 退出全屏横屏：纯竖屏掩码，或 dismiss / 显式几何更新 / 旧 UIDevice 竖屏请求，才收回横屏。
+        // 关键：setNeedsUpdate/present/attemptRotation 遇到混合掩码（允许横竖屏的根控制器）不抢转，
+        // 防止视频仍处于横屏全屏时，被根容器一次普通刷新误打回竖屏。
+        BOOL explicitPortraitReturn = !hasLandscape ||
+            [source isEqualToString:@"dismiss"] ||
+            [source isEqualToString:@"requestGeometry"] ||
+            [source hasPrefix:@"UIDevice"] ||
+            [source isEqualToString:@"UIApplication.statusBarOrientation"];
+        if (explicitPortraitReturn) {
+            gnoix_guest_send_orientation_request(UIInterfaceOrientationPortrait, source);
+        }
+    }
+}
+
+static void gnoix_guest_schedule_vc_orientation_eval(NSTimeInterval delay,
+                                                     UIViewController *hint,
+                                                     NSString *source) {
+    __weak UIViewController *weakHint = hint;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(MAX(0.0, delay) * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        @try {
+            UIViewController *vc = weakHint;
+            if (!vc) vc = gnoix_guest_top_view_controller();
+            if (!vc) return;
+            while (vc.presentedViewController) {
+                if (gnoix_guest_is_system_overlay_vc(vc.presentedViewController)) return;
+                vc = vc.presentedViewController;
+            }
+            if (gnoix_guest_is_system_overlay_vc(vc)) return;
+            UIInterfaceOrientationMask mask = [vc supportedInterfaceOrientations];
+            gnoix_guest_handle_vc_orientation_mask(mask, source);
+        } @catch (__unused NSException *e) {}
+    });
+}
+
+static BOOL gnoix_override_method(Class cls, SEL sel, IMP replacement, IMP *outOriginal) {
+    if (!cls || !sel || !replacement) return NO;
+    Method method = class_getInstanceMethod(cls, sel);
+    if (!method) return NO;
+    IMP original = method_getImplementation(method);
+    const char *types = method_getTypeEncoding(method);
+    if (!class_addMethod(cls, sel, replacement, types)) {
+        method_setImplementation(method, replacement);
+    }
+    if (outOriginal) *outOriginal = original;
+    return YES;
+}
+
+static void (*g_origVCSetNeedsOrientationUpdate)(id, SEL);
+static void gnoix_hook_vc_setNeedsUpdate(id self, SEL _cmd) {
+    if (g_origVCSetNeedsOrientationUpdate) g_origVCSetNeedsOrientationUpdate(self, _cmd);
+    gnoix_guest_schedule_vc_orientation_eval(0.02, (UIViewController *)self, @"setNeedsUpdate");
+}
+
+static void (*g_origVCAttemptRotation)(id, SEL);
+static void gnoix_hook_class_attemptRotation(id self, SEL _cmd) {
+    if (g_origVCAttemptRotation) g_origVCAttemptRotation(self, _cmd);
+    gnoix_guest_schedule_vc_orientation_eval(0.04, nil, @"attemptRotation");
+}
+
+static void (*g_origVCPresent)(id, SEL, UIViewController *, BOOL, void (^)(void));
+static void gnoix_hook_vc_present(id self, SEL _cmd, UIViewController *vcToPresent, BOOL animated, void (^completion)(void)) {
+    void (^wrapped)(void) = ^{
+        if (completion) completion();
+        gnoix_guest_schedule_vc_orientation_eval(0.04, vcToPresent ?: (UIViewController *)self, @"present");
+    };
+    if (g_origVCPresent) g_origVCPresent(self, _cmd, vcToPresent, animated, wrapped);
+}
+
+static void (*g_origVCDismiss)(id, SEL, BOOL, void (^)(void));
+static void gnoix_hook_vc_dismiss(id self, SEL _cmd, BOOL animated, void (^completion)(void)) {
+    void (^wrapped)(void) = ^{
+        if (completion) completion();
+        gnoix_guest_schedule_vc_orientation_eval(0.06, nil, @"dismiss");
+    };
+    if (g_origVCDismiss) g_origVCDismiss(self, _cmd, animated, wrapped);
+}
+
+static void (*g_origSceneRequestGeometry)(id, SEL, id, void (^)(NSError *));
+static void gnoix_hook_scene_requestGeometry(id self, SEL _cmd, id preferences, void (^errorHandler)(NSError *)) {
+    UIInterfaceOrientationMask mask = 0;
+    @try {
+        if (preferences && [preferences respondsToSelector:@selector(interfaceOrientations)]) {
+            mask = ((UIInterfaceOrientationMask (*)(id, SEL))objc_msgSend)(preferences, @selector(interfaceOrientations));
+        }
+    } @catch (__unused NSException *e) { mask = 0; }
+    if (g_origSceneRequestGeometry) g_origSceneRequestGeometry(self, _cmd, preferences, errorHandler);
+    if (mask != 0) gnoix_guest_handle_vc_orientation_mask(mask, @"requestGeometry");
+}
+
+static void (*g_origDeviceSetValueForKey)(id, SEL, id, NSString *);
+static void gnoix_hook_device_setValueForKey(id self, SEL _cmd, id value, NSString *key) {
+    if ([key isKindOfClass:[NSString class]] && [key isEqualToString:@"orientation"]) {
+        NSInteger raw = [value respondsToSelector:@selector(integerValue)] ? [value integerValue] : 0;
+        UIInterfaceOrientation orientation = (UIInterfaceOrientation)raw;
+        if (gnoix_guest_is_valid_orientation(orientation)) {
+            gnoix_guest_send_orientation_request(orientation, @"UIDevice.setValue");
+        }
+    }
+    if (g_origDeviceSetValueForKey) g_origDeviceSetValueForKey(self, _cmd, value, key);
+}
+
+static void (*g_origDeviceSetOrientation)(id, SEL, UIInterfaceOrientation);
+static void gnoix_hook_device_setOrientation(id self, SEL _cmd, UIInterfaceOrientation orientation) {
+    if (gnoix_guest_is_valid_orientation(orientation)) {
+        gnoix_guest_send_orientation_request(orientation, @"UIDevice.setOrientation");
+    }
+    if (g_origDeviceSetOrientation) g_origDeviceSetOrientation(self, _cmd, orientation);
+}
+
+static void (*g_origDeviceSetOrientationAnimated)(id, SEL, UIInterfaceOrientation, BOOL);
+static void gnoix_hook_device_setOrientationAnimated(id self, SEL _cmd, UIInterfaceOrientation orientation, BOOL animated) {
+    if (gnoix_guest_is_valid_orientation(orientation)) {
+        gnoix_guest_send_orientation_request(orientation, @"UIDevice.setOrientationAnimated");
+    }
+    if (g_origDeviceSetOrientationAnimated) g_origDeviceSetOrientationAnimated(self, _cmd, orientation, animated);
+}
+
+static void (*g_origApplicationSetStatusBarOrientation)(id, SEL, UIInterfaceOrientation, BOOL);
+static void gnoix_hook_application_setStatusBarOrientation(id self, SEL _cmd, UIInterfaceOrientation orientation, BOOL animated) {
+    if (gnoix_guest_is_valid_orientation(orientation)) {
+        gnoix_guest_send_orientation_request(orientation, @"UIApplication.statusBarOrientation");
+    }
+    if (g_origApplicationSetStatusBarOrientation) g_origApplicationSetStatusBarOrientation(self, _cmd, orientation, animated);
+}
+
+static void gnoix_guest_install_orientation_hooks(NSDictionary *appInfo, NSString *lcHomePath) {
+    if (g_guestOrientationHooksInstalled) return;
+    NSString *key = appInfo[@"selectedContainer"];
+    if (![key isKindOfClass:[NSString class]] || key.length == 0) key = appInfo[@"LCDataUUID"];
+    if (![key isKindOfClass:[NSString class]] || key.length == 0) return;
+    NSString *home = lcHomePath.length > 0 ? lcHomePath : getenv("LC_HOME_PATH") ? [NSString stringWithUTF8String:getenv("LC_HOME_PATH")] : nil;
+    if (home.length == 0) return;
+    g_guestOrientationControlKey = [key stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
+    g_guestOrientationControlDirectory = [[home stringByAppendingPathComponent:@"Documents"]
+                                          stringByAppendingPathComponent:@"MultitaskControl"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:g_guestOrientationControlDirectory
+                              withIntermediateDirectories:YES attributes:nil error:nil];
+
+    Class vcCls = NSClassFromString(@"UIViewController");
+    if (vcCls) {
+        gnoix_override_method(vcCls,
+                              NSSelectorFromString(@"setNeedsUpdateOfSupportedInterfaceOrientations"),
+                              (IMP)gnoix_hook_vc_setNeedsUpdate,
+                              &g_origVCSetNeedsOrientationUpdate);
+        gnoix_override_method(vcCls,
+                              NSSelectorFromString(@"presentViewController:animated:completion:"),
+                              (IMP)gnoix_hook_vc_present,
+                              &g_origVCPresent);
+        gnoix_override_method(vcCls,
+                              NSSelectorFromString(@"dismissViewControllerAnimated:completion:"),
+                              (IMP)gnoix_hook_vc_dismiss,
+                              &g_origVCDismiss);
+        Class vcMeta = object_getClass(vcCls);
+        gnoix_override_method(vcMeta,
+                              NSSelectorFromString(@"attemptRotationToDeviceOrientation"),
+                              (IMP)gnoix_hook_class_attemptRotation,
+                              &g_origVCAttemptRotation);
+    }
+    Class windowSceneCls = NSClassFromString(@"UIWindowScene");
+    if (windowSceneCls) {
+        gnoix_override_method(windowSceneCls,
+                              NSSelectorFromString(@"requestGeometryUpdateWithPreferences:errorHandler:"),
+                              (IMP)gnoix_hook_scene_requestGeometry,
+                              &g_origSceneRequestGeometry);
+    }
+    Class deviceCls = NSClassFromString(@"UIDevice");
+    if (deviceCls) {
+        gnoix_override_method(deviceCls,
+                              NSSelectorFromString(@"setValue:forKey:"),
+                              (IMP)gnoix_hook_device_setValueForKey,
+                              &g_origDeviceSetValueForKey);
+        gnoix_override_method(deviceCls,
+                              NSSelectorFromString(@"setOrientation:"),
+                              (IMP)gnoix_hook_device_setOrientation,
+                              &g_origDeviceSetOrientation);
+        gnoix_override_method(deviceCls,
+                              NSSelectorFromString(@"setOrientation:animated:"),
+                              (IMP)gnoix_hook_device_setOrientationAnimated,
+                              &g_origDeviceSetOrientationAnimated);
+    }
+    Class appCls = NSClassFromString(@"UIApplication");
+    if (appCls) {
+        gnoix_override_method(appCls,
+                              NSSelectorFromString(@"setStatusBarOrientation:animated:"),
+                              (IMP)gnoix_hook_application_setStatusBarOrientation,
+                              &g_origApplicationSetStatusBarOrientation);
+    }
+    g_guestOrientationHooksInstalled = YES;
+    GnoixGuestBootLog(@"🧭 [多任务方向] 客态转屏桥接已安装 key=%@", g_guestOrientationControlKey);
+}
+
+static NSString *g_lpCrashReportPath = nil;
+
+static void lp_crash_signal_handler(int sig, siginfo_t *info, void *context) {
+    void *callstack[64];
+    int frames = backtrace(callstack, 64);
+    char **strs = backtrace_symbols(callstack, frames);
+    NSMutableString *out = [NSMutableString stringWithFormat:@"💥 [CRASH] signal %d (%s), addr: %p\n", sig, strsignal(sig), info ? info->si_addr : NULL];
+#if defined(__arm64__)
+    if (context) {
+        ucontext_t *uc = (ucontext_t *)context;
+        uint64_t pc = uc->uc_mcontext->__ss.__pc;
+        uint64_t lr = uc->uc_mcontext->__ss.__lr;
+        uint64_t sp = uc->uc_mcontext->__ss.__sp;
+        uint64_t x0 = uc->uc_mcontext->__ss.__x[0];
+        uint64_t x1 = uc->uc_mcontext->__ss.__x[1];
+        uint64_t x19 = uc->uc_mcontext->__ss.__x[19];
+        uint64_t x20 = uc->uc_mcontext->__ss.__x[20];
+        uint64_t x21 = uc->uc_mcontext->__ss.__x[21];
+        [out appendFormat:@"🧪 [CRASH-CTX] pc=%p lr=%p sp=%p x0=%p x1=%p x19=%p x20=%p x21=%p\n",
+            (void *)(uintptr_t)pc, (void *)(uintptr_t)lr, (void *)(uintptr_t)sp,
+            (void *)(uintptr_t)x0, (void *)(uintptr_t)x1, (void *)(uintptr_t)x19,
+            (void *)(uintptr_t)x20, (void *)(uintptr_t)x21];
+        if (sp != 0) {
+            uint64_t saved_x20 = 0;
+            vm_size_t readOut = 0;
+            kern_return_t kr = vm_read_overwrite(mach_task_self(), (vm_address_t)sp,
+                sizeof(saved_x20), (vm_address_t)&saved_x20, &readOut);
+            if (kr == KERN_SUCCESS && readOut == sizeof(saved_x20)) {
+                uint64_t mainQ = (uint64_t)(uintptr_t)dispatch_get_main_queue();
+                [out appendFormat:@"🧪 [CRASH-DQ] x20=%p x1=%p mainQ=%p isMainQueue=%d\n",
+                    (void *)(uintptr_t)x20, (void *)(uintptr_t)x1, (void *)(uintptr_t)mainQ,
+                    (x20 == mainQ || x1 == mainQ)];
+            }
+        }
+    }
+#endif
+    int imgCount = _dyld_image_count();
+    for (int i = 0; i < imgCount; i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (!name) continue;
+        if (strstr(name, "CydiaSubstrate") || strstr(name, "TweakLoader") ||
+            strstr(name, "LiveContainerShared") || strstr(name, "MTXX")) {
+            [out appendFormat:@"🧪 [CRASH-IMG] %s base=%p\n", name, (void *)_dyld_get_image_header(i)];
+        }
+    }
+    if (strs) {
+        for (int i = 0; i < frames; ++i) {
+            [out appendFormat:@"#%02d %s\n", i, strs[i]];
+        }
+        free(strs);
+    }
+    for (int i = 0; i < frames && i < 16; ++i) {
+        Dl_info dli;
+        if (dladdr(callstack[i], &dli) && dli.dli_fbase && dli.dli_fname) {
+            const char *slash = strrchr(dli.dli_fname, '/');
+            const char *shortName = slash ? slash + 1 : dli.dli_fname;
+            unsigned long long off = (unsigned long long)((uintptr_t)callstack[i] - (uintptr_t)dli.dli_fbase);
+            long long symOff = dli.dli_saddr ? (long long)((uintptr_t)callstack[i] - (uintptr_t)dli.dli_saddr) : -1;
+            [out appendFormat:@"#%02d img=%s base=%p off=0x%llx sym=%s symoff=%lld\n",
+                i, shortName, dli.dli_fbase, off, dli.dli_sname ? dli.dli_sname : "?", symOff];
+        }
+    }
+    if (g_lpCrashReportPath.length > 0) {
+        [out writeToFile:g_lpCrashReportPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
+    NSLog(@"[LP-Crash] %@", out);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = SIG_DFL;
+    sigemptyset(&sa.sa_mask);
+    sigaction(sig, &sa, NULL);
+    raise(sig);
+}
+
+static void lp_install_crash_handler(NSString *crashPath) {
+    if (crashPath.length > 0) g_lpCrashReportPath = [crashPath copy];
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = lp_crash_signal_handler;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
+    sigaction(SIGABRT, &sa, NULL);
+    sigaction(SIGILL, &sa, NULL);
+    sigaction(SIGTRAP, &sa, NULL);
+}
+
 @interface LiveProcessHandler : NSObject <NSExtensionRequestHandling>
 @end
 
@@ -452,7 +1004,239 @@ static NSDictionary *retrievedAppInfo;
 }
 @end
 
+static void GnoixWorkerAppendStatus(NSString *statusPath, NSString *stage);
+
+static BOOL GnoixStageMachOFile(NSString *srcPath, NSString *dstPath) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    struct stat srcStat;
+    if (stat(srcPath.fileSystemRepresentation, &srcStat) != 0) {
+        return NO;
+    }
+    // 不再按 size/mtime 复用 LP 容器内旧暂存文件：宿主重签后文件大小不变且 copyItem 可能保留秒级 mtime，
+    // 旧缓存会导致 Worker 仍加载旧签名/半签名 dylib。dylib 数量少，直接重新 APFS clonefile 成本极低。
+    NSString *parent = [dstPath stringByDeletingLastPathComponent];
+    if (parent.length > 0 && ![fm fileExistsAtPath:parent]) {
+        [fm createDirectoryAtPath:parent withIntermediateDirectories:YES attributes:nil error:nil];
+    }
+    unlink(dstPath.fileSystemRepresentation);
+    if (clonefile(srcPath.fileSystemRepresentation, dstPath.fileSystemRepresentation, 0) == 0) {
+        return YES;
+    }
+    NSError *copyErr = nil;
+    if ([fm copyItemAtPath:srcPath toPath:dstPath error:&copyErr]) {
+        return YES;
+    }
+    NSLog(@"[GnoixGuest] ⚠️ [WorkerStage] 复制 Mach-O 失败 (%@ -> %@): %@", srcPath.lastPathComponent, dstPath, copyErr.localizedDescription ?: @"unknown");
+    return NO;
+}
+
+static BOOL GnoixEnsureSymlink(NSString *targetPath, NSString *linkPath) {
+    char buf[PATH_MAX];
+    ssize_t n = readlink(linkPath.fileSystemRepresentation, buf, sizeof(buf) - 1);
+    if (n > 0) {
+        buf[n] = '\0';
+        if (strcmp(buf, targetPath.fileSystemRepresentation) == 0) {
+            return YES;
+        }
+    }
+    [[NSFileManager defaultManager] removeItemAtPath:linkPath error:nil];
+    return symlink(targetPath.fileSystemRepresentation, linkPath.fileSystemRepresentation) == 0;
+}
+
+static int64_t GnoixCalculateDirBytesDedup(NSString *dirPath, NSMutableSet<NSString *> *seenInodes) {
+    if (dirPath.length == 0) return 0;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSURL *dirURL = [NSURL fileURLWithPath:dirPath isDirectory:YES];
+    NSArray<NSURLResourceKey> *keys = @[NSURLIsRegularFileKey, NSURLIsSymbolicLinkKey, NSURLTotalFileAllocatedSizeKey, NSURLFileSizeKey];
+    NSDirectoryEnumerator<NSURL *> *enumerator = [fm enumeratorAtURL:dirURL
+                                          includingPropertiesForKeys:keys
+                                                             options:0
+                                                        errorHandler:nil];
+    int64_t total = 0;
+    for (NSURL *fileURL in enumerator) {
+        @autoreleasepool {
+            NSDictionary<NSURLResourceKey, id> *vals = [fileURL resourceValuesForKeys:keys error:nil];
+            if ([vals[NSURLIsSymbolicLinkKey] boolValue] || ![vals[NSURLIsRegularFileKey] boolValue]) {
+                continue;
+            }
+            struct stat st;
+            if (lstat(fileURL.fileSystemRepresentation, &st) != 0) continue;
+            NSString *inodeKey = [NSString stringWithFormat:@"%d:%llu", st.st_dev, (unsigned long long)st.st_ino];
+            if ([seenInodes containsObject:inodeKey]) continue;
+            [seenInodes addObject:inodeKey];
+            NSNumber *allocNum = vals[NSURLTotalFileAllocatedSizeKey];
+            if (allocNum) {
+                total += allocNum.longLongValue;
+            } else if (st.st_blocks > 0) {
+                total += (int64_t)st.st_blocks * 512;
+            } else {
+                total += [vals[NSURLFileSizeKey] longLongValue];
+            }
+        }
+    }
+    return total;
+}
+
+static void GnoixReportLPContainerStorageAsync(NSString *lcHomePath, BOOL isHeadlessWorker) {
+    const char *lpHomeC = getenv("LP_HOME_PATH");
+    if (!lpHomeC || lpHomeC[0] == '\0') return;
+    NSString *lpHome = [NSString stringWithUTF8String:lpHomeC];
+    NSString *hostHome = [lcHomePath isKindOfClass:[NSString class]] ? [lcHomePath copy] : nil;
+
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0), ^{
+        @autoreleasepool {
+            NSFileManager *fm = [NSFileManager defaultManager];
+            NSMutableArray<NSString *> *reportDirs = [NSMutableArray array];
+            if (hostHome.length > 0) {
+                [reportDirs addObject:[hostHome stringByAppendingPathComponent:@"Documents/.gnoix_ext_storage"]];
+            }
+
+            // 按宿主清理标记清空 LiveProcess 扩展缓存
+            if (hostHome.length > 0) {
+                NSString *flagPath = [[hostHome stringByAppendingPathComponent:@"Documents/.gnoix_ext_storage"]
+                                      stringByAppendingPathComponent:@"clean_liveprocess.flag"];
+                if ([fm fileExistsAtPath:flagPath]) {
+                    NSArray<NSString *> *cacheRelPaths = isHeadlessWorker
+                        ? @[@"Library/Caches", @"tmp"]
+                        : @[@"Library/Caches", @"tmp", @"Documents/GnoixWorkerStage"];
+                    for (NSString *rel in cacheRelPaths) {
+                        NSString *dir = [lpHome stringByAppendingPathComponent:rel];
+                        NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:dir error:nil];
+                        for (NSString *name in entries) {
+                            [fm removeItemAtPath:[dir stringByAppendingPathComponent:name] error:nil];
+                        }
+                    }
+                    [fm removeItemAtPath:flagPath error:nil];
+                }
+            }
+
+            NSMutableSet<NSString *> *seen = [NSMutableSet set];
+            int64_t totalBytes = GnoixCalculateDirBytesDedup(lpHome, seen);
+            NSMutableSet<NSString *> *cacheSeen = [NSMutableSet set];
+            int64_t cacheBytes = GnoixCalculateDirBytesDedup([lpHome stringByAppendingPathComponent:@"Library/Caches"], cacheSeen)
+                + GnoixCalculateDirBytesDedup([lpHome stringByAppendingPathComponent:@"tmp"], cacheSeen);
+
+            NSDictionary *payload = @{
+                @"id": @"liveprocess",
+                @"name": @"LiveProcess 多任务扩展",
+                @"bytes": @(totalBytes),
+                @"cacheBytes": @(cacheBytes),
+                @"updatedAt": @((long long)([[NSDate date] timeIntervalSince1970]))
+            };
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+            if (!jsonData) return;
+
+            for (NSString *dir in reportDirs) {
+                [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+                [jsonData writeToFile:[dir stringByAppendingPathComponent:@"liveprocess.json"] atomically:YES];
+            }
+        }
+    });
+}
+
+/// iOS Seatbelt 只允许 App Extension 对自身容器 (LP_HOME_PATH/Documents) 内的 Mach-O 执行 mmap(PROT_EXEC)。
+/// 将需要 dlopen 的 dylib（以及 HotSpot21 目录下的所有 .dylib）APFS clonefile 零拷贝暂存到 LP 容器内，
+/// 对非可执行大文件（如 94MB lib/modules）建立符号链接以避免双倍磁盘占用。
+static NSString *GnoixWorkerStageDylibIntoLPContainer(NSString *dylibPath, NSString *statusPath, NSString **outStagedHotSpotDir) {
+    if (outStagedHotSpotDir) *outStagedHotSpotDir = nil;
+    const char *lpHomeC = getenv("LP_HOME_PATH");
+    if (!lpHomeC || lpHomeC[0] == '\0' || dylibPath.length == 0) {
+        return dylibPath;
+    }
+    NSString *lpDocs = [[NSString stringWithUTF8String:lpHomeC] stringByAppendingPathComponent:@"Documents"];
+    NSString *stageRoot = [lpDocs stringByAppendingPathComponent:@"GnoixWorkerStage"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+
+    NSString *parentDir = [dylibPath stringByDeletingLastPathComponent];
+    if ([parentDir.lastPathComponent isEqualToString:@"HotSpot21"]) {
+        NSString *stagedHS = [stageRoot stringByAppendingPathComponent:@"HotSpot21"];
+        NSString *stagedLib = [stagedHS stringByAppendingPathComponent:@"lib"];
+        NSString *stagedServer = [stagedLib stringByAppendingPathComponent:@"server"];
+        [fm createDirectoryAtPath:stagedServer withIntermediateDirectories:YES attributes:nil error:nil];
+
+        // 1. 暂存 HotSpot21 根目录下所有条目（dylib 走 clonefile/copy，数据目录/文件走 symlink）
+        NSArray<NSString *> *topEntries = [fm contentsOfDirectoryAtPath:parentDir error:nil];
+        for (NSString *name in topEntries) {
+            if ([name isEqualToString:@"lib"]) continue;
+            NSString *src = [parentDir stringByAppendingPathComponent:name];
+            NSString *dst = [stagedHS stringByAppendingPathComponent:name];
+            if ([name hasSuffix:@".dylib"]) {
+                if (!GnoixStageMachOFile(src, dst)) {
+                    GnoixWorkerAppendStatus(statusPath, [NSString stringWithFormat:@"stage_failed:%@", name]);
+                    return nil;
+                }
+            } else {
+                GnoixEnsureSymlink(src, dst);
+            }
+        }
+
+        // 2. 暂存 HotSpot21/lib 下所有条目（*.dylib 走 clonefile/copy，94MB modules 等走 symlink）
+        NSString *srcLib = [parentDir stringByAppendingPathComponent:@"lib"];
+        NSArray<NSString *> *libEntries = [fm contentsOfDirectoryAtPath:srcLib error:nil];
+        for (NSString *name in libEntries) {
+            if ([name isEqualToString:@"server"]) continue;
+            NSString *src = [srcLib stringByAppendingPathComponent:name];
+            NSString *dst = [stagedLib stringByAppendingPathComponent:name];
+            if ([name hasSuffix:@".dylib"]) {
+                if (!GnoixStageMachOFile(src, dst)) {
+                    GnoixWorkerAppendStatus(statusPath, [NSString stringWithFormat:@"stage_failed:lib/%@", name]);
+                    return nil;
+                }
+            } else {
+                GnoixEnsureSymlink(src, dst);
+            }
+        }
+
+        // 3. 暂存 HotSpot21/lib/server 下所有条目（libjvm.dylib 等）
+        NSString *srcServer = [srcLib stringByAppendingPathComponent:@"server"];
+        NSArray<NSString *> *serverEntries = [fm contentsOfDirectoryAtPath:srcServer error:nil];
+        for (NSString *name in serverEntries) {
+            NSString *src = [srcServer stringByAppendingPathComponent:name];
+            NSString *dst = [stagedServer stringByAppendingPathComponent:name];
+            if ([name hasSuffix:@".dylib"]) {
+                if (!GnoixStageMachOFile(src, dst)) {
+                    GnoixWorkerAppendStatus(statusPath, [NSString stringWithFormat:@"stage_failed:lib/server/%@", name]);
+                    return nil;
+                }
+            } else {
+                GnoixEnsureSymlink(src, dst);
+            }
+        }
+
+        if (outStagedHotSpotDir) *outStagedHotSpotDir = stagedHS;
+        return [stagedHS stringByAppendingPathComponent:dylibPath.lastPathComponent];
+    }
+
+    NSString *singleDir = [stageRoot stringByAppendingPathComponent:@"Single"];
+    [fm createDirectoryAtPath:singleDir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *dstSingle = [singleDir stringByAppendingPathComponent:dylibPath.lastPathComponent];
+    if (!GnoixStageMachOFile(dylibPath, dstSingle)) {
+        GnoixWorkerAppendStatus(statusPath, [NSString stringWithFormat:@"stage_failed:%@", dylibPath.lastPathComponent]);
+        return nil;
+    }
+    return dstSingle;
+}
+
+static void GnoixWorkerAppendStatus(NSString *statusPath, NSString *stage) {
+    if (!stage) return;
+    GnoixGuestBootLog(@"[WorkerStage] %@", stage);
+    if (![statusPath isKindOfClass:[NSString class]] || statusPath.length == 0) return;
+    NSString *line = [NSString stringWithFormat:@"[%.3f] %@\n", [[NSDate date] timeIntervalSince1970], stage];
+    NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
+    if (!data) return;
+    int fd = open(statusPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0) {
+        write(fd, data.bytes, data.length);
+        close(fd);
+    }
+}
+
+extern void litehook_rebind_symbol(const void *targetHeader, void *replacee, void *replacement, bool (*exceptionFilter)(const void *header));
+
 int LiveProcessMain(int argc, char *argv[]) {
+    BOOL syncGuardOK = gnoix_guest_install_dispatch_sync_guard((GnoixLitehookRebindSymbolFn)litehook_rebind_symbol);
+    NSString *extBuild = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"?";
+    GnoixGuestBootLog(@"🛡️ 主队列同步派发兼容保护: %@ (build=%@, pid=%d)", syncGuardOK ? @"已通过 litehook 安装" : @"安装失败(缺少 litehook)", extBuild, getpid());
     GnoixGuestBootLog(@"LiveProcessMain 进入，等待宿主握手");
     // 1. 等待 NSExtensionContext 投递宿主参数（官方标准握手）
     CFRunLoopRun();
@@ -471,7 +1255,213 @@ int LiveProcessMain(int argc, char *argv[]) {
         setenv("LC_HOME_PATH", lcHomePath.fileSystemRepresentation, 1);
     }
 
+    // 1.9 单开内置 TXM / JIT 辅助调试器模式（零额外扩展 Target，复用 LiveProcess.appex 附加回宿主 PID）
+    if ([appInfo[@"GnoixTXMHelperMode"] boolValue]) {
+        if ([lcHomePath isKindOfClass:[NSString class]] && lcHomePath.length > 0) {
+            NSString *txmCrashPath = [[lcHomePath stringByAppendingPathComponent:@"Documents"]
+                                      stringByAppendingPathComponent:@"GnoixTXMHelperCrash.txt"];
+            lp_install_crash_handler(txmCrashPath);
+        }
+
+        NSString *txmStatusPath = [appInfo[@"txmStatusPath"] isKindOfClass:[NSString class]]
+            ? appInfo[@"txmStatusPath"]
+            : nil;
+        pid_t targetPID = (pid_t)[appInfo[@"txmTargetPID"] intValue];
+        BOOL requiresResident = [appInfo[@"txmRequiresResident"] boolValue];
+        NSData *pairingData = [appInfo[@"txmPairingJSONData"] isKindOfClass:[NSData class]]
+            ? appInfo[@"txmPairingJSONData"]
+            : nil;
+
+        static NSMutableArray<NSURL *> *sTXMRetainedURLs = nil;
+        sTXMRetainedURLs = [NSMutableArray array];
+        NSArray *workerBookmarks = appInfo[@"workerBookmarks"];
+        NSUInteger totalBookmarks = 0;
+        NSUInteger okBookmarks = 0;
+        if ([workerBookmarks isKindOfClass:[NSArray class]]) {
+            for (NSData *bm in workerBookmarks) {
+                if (![bm isKindOfClass:[NSData class]]) continue;
+                totalBookmarks++;
+                BOOL isStale = NO;
+                NSError *bmErr = nil;
+                NSURL *url = [NSURL URLByResolvingBookmarkData:bm
+                                                       options:0
+                                                 relativeToURL:nil
+                                           bookmarkDataIsStale:&isStale
+                                                         error:&bmErr];
+                if (url) {
+                    if ([url startAccessingSecurityScopedResource]) {
+                        okBookmarks++;
+                    }
+                    [sTXMRetainedURLs addObject:url];
+                } else {
+                    NSLog(@"[GnoixGuest] ⚠️ [TXMHelper] 解析书签失败: %@", bmErr.localizedDescription ?: @"unknown");
+                }
+            }
+        }
+
+        GnoixWorkerAppendStatus(txmStatusPath, [NSString stringWithFormat:@"helper_entered:pid=%d,target=%d,resident=%d,bookmarks=%lu/%lu",
+                                                getpid(), (int)targetPID, requiresResident ? 1 : 0,
+                                                (unsigned long)okBookmarks, (unsigned long)totalBookmarks]);
+
+        if (targetPID <= 0 || targetPID == getpid() || pairingData.length == 0) {
+            GnoixWorkerAppendStatus(txmStatusPath, @"txm_failed:invalid_args");
+            usleep(100000);
+            _exit(2);
+        }
+
+        NSURL *hostAppURL = [[[NSBundle mainBundle].bundleURL URLByDeletingLastPathComponent] URLByDeletingLastPathComponent];
+        NSString *hostUIPath = [hostAppURL.path stringByAppendingPathComponent:@"Frameworks/GnoixHostUI.framework/GnoixHostUI"];
+        void *hostUIHandle = dlopen(hostUIPath.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
+        if (!hostUIHandle) {
+            hostUIHandle = dlopen("@rpath/GnoixHostUI.framework/GnoixHostUI", RTLD_NOW | RTLD_GLOBAL);
+        }
+        if (!hostUIHandle) {
+            const char *dlErr = dlerror();
+            GnoixWorkerAppendStatus(txmStatusPath, [NSString stringWithFormat:@"txm_failed:dlopen_hostui:%s", dlErr ?: "unknown"]);
+            usleep(100000);
+            _exit(3);
+        }
+
+        Class entryCls = NSClassFromString(@"GnoixTXMHelperEntry");
+        SEL startSel = NSSelectorFromString(@"startWithTargetPID:requiresResident:pairingJSONData:statusPath:");
+        if (!entryCls || ![entryCls respondsToSelector:startSel]) {
+            GnoixWorkerAppendStatus(txmStatusPath, @"txm_failed:missing_entry_class");
+            usleep(100000);
+            _exit(4);
+        }
+
+        GnoixWorkerAppendStatus(txmStatusPath, @"hostui_loaded");
+        void (*startFn)(id, SEL, pid_t, BOOL, NSData *, NSString *) =
+            (void (*)(id, SEL, pid_t, BOOL, NSData *, NSString *))objc_msgSend;
+        startFn(entryCls, startSel, targetPID, requiresResident, pairingData, txmStatusPath);
+
+        CFRunLoopRun();
+        return 0;
+    }
+
+    // 2.0 通用无界面后台插件子进程模式（不加载客态 App UI，支持可选端内真 JIT + TXM）
+    if ([appInfo[@"GnoixHeadlessWorkerMode"] boolValue]) {
+        if ([lcHomePath isKindOfClass:[NSString class]] && lcHomePath.length > 0) {
+            NSString *workerCrashPath = [[lcHomePath stringByAppendingPathComponent:@"Documents"]
+                                         stringByAppendingPathComponent:@"GnoixWorkerCrash.txt"];
+            lp_install_crash_handler(workerCrashPath);
+        }
+
+        NSString *workerStatusPath = [appInfo[@"workerStatusPath"] isKindOfClass:[NSString class]]
+            ? appInfo[@"workerStatusPath"]
+            : nil;
+
+        static NSMutableArray<NSURL *> *sWorkerRetainedURLs = nil;
+        sWorkerRetainedURLs = [NSMutableArray array];
+        NSArray *workerBookmarks = appInfo[@"workerBookmarks"];
+        NSUInteger totalBookmarks = 0;
+        NSUInteger okBookmarks = 0;
+        if ([workerBookmarks isKindOfClass:[NSArray class]]) {
+            for (NSData *bm in workerBookmarks) {
+                if (![bm isKindOfClass:[NSData class]]) continue;
+                totalBookmarks++;
+                BOOL isStale = NO;
+                NSError *bmErr = nil;
+                // 与多任务主链路保持一致使用 options:0，避免 iOS 26/27 下 WithoutUI 触发书签解析失败
+                NSURL *url = [NSURL URLByResolvingBookmarkData:bm
+                                                       options:0
+                                                 relativeToURL:nil
+                                           bookmarkDataIsStale:&isStale
+                                                         error:&bmErr];
+                if (url) {
+                    if ([url startAccessingSecurityScopedResource]) {
+                        okBookmarks++;
+                    }
+                    [sWorkerRetainedURLs addObject:url];
+                } else {
+                    NSLog(@"[GnoixGuest] ⚠️ [Worker] 解析书签失败: %@", bmErr.localizedDescription ?: @"unknown");
+                }
+            }
+        }
+
+        GnoixWorkerAppendStatus(workerStatusPath, [NSString stringWithFormat:@"liveprocess_entered:pid=%d", getpid()]);
+        GnoixWorkerAppendStatus(workerStatusPath, [NSString stringWithFormat:@"bookmarks_ok:%lu/%lu", (unsigned long)okBookmarks, (unsigned long)totalBookmarks]);
+        GnoixReportLPContainerStorageAsync(lcHomePath, YES);
+
+        BOOL hasTXM = [appInfo[@"GnoixHasTXM"] boolValue];
+        g_lpHasTXM = hasTXM;
+        setenv("XNU_HAS_TXM", hasTXM ? "1" : "0", 1);
+
+        NSString *abortPath = [appInfo[@"jitAbortPath"] isKindOfClass:[NSString class]] ? appInfo[@"jitAbortPath"] : nil;
+        if ([appInfo[@"GnoixWaitForJIT"] boolValue] && !GnoixGuestIsJITEnabled()) {
+            GnoixWorkerAppendStatus(workerStatusPath, @"waiting_jit");
+            GnoixGuestBootLog(@"⚡️ [WorkerJIT] 等待宿主挂载 debug_proxy / TXM 调试器 (pid=%d, hasTXM=%d)...", getpid(), hasTXM);
+            NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:60.0];
+            BOOL aborted = NO;
+            while (!GnoixGuestIsJITEnabled() && [deadline timeIntervalSinceNow] > 0) {
+                if (abortPath && abortPath.length > 0 && access(abortPath.fileSystemRepresentation, F_OK) == 0) {
+                    aborted = YES;
+                    break;
+                }
+                usleep(25000);
+            }
+            if (GnoixGuestIsJITEnabled()) {
+                GnoixWorkerAppendStatus(workerStatusPath, @"jit_ready");
+                GnoixGuestBootLog(@"✅ [WorkerJIT] JIT 挂载就绪 (pid=%d, CS_DEBUGGED=1, hasTXM=%d)", getpid(), hasTXM);
+            } else if (aborted) {
+                GnoixWorkerAppendStatus(workerStatusPath, @"jit_aborted");
+                GnoixGuestBootLog(@"⚠️ [WorkerJIT] 收到宿主挂载失败信号，以 jitEnabled=0 通知 Worker");
+            } else {
+                GnoixWorkerAppendStatus(workerStatusPath, @"jit_wait_timeout");
+                GnoixGuestBootLog(@"⚠️ [WorkerJIT] 等待宿主 JIT 挂载超时 (60s)，以 jitEnabled=0 通知 Worker");
+            }
+        }
+
+        NSString *dylibPath = [appInfo[@"workerDylibPath"] isKindOfClass:[NSString class]] ? appInfo[@"workerDylibPath"] : nil;
+        NSString *entrySym = [appInfo[@"workerEntrySymbol"] isKindOfClass:[NSString class]] ? appInfo[@"workerEntrySymbol"] : nil;
+        NSString *configJSON = [appInfo[@"workerConfigJSON"] isKindOfClass:[NSString class]] ? appInfo[@"workerConfigJSON"] : @"{}";
+        if (dylibPath.length == 0 || entrySym.length == 0) {
+            GnoixWorkerAppendStatus(workerStatusPath, @"missing_dylib_or_entry");
+            GnoixGuestBootLog(@"❌ [Worker] 缺少 workerDylibPath 或 workerEntrySymbol");
+            _exit(2);
+        }
+        NSString *stagedHotSpotDir = nil;
+        NSString *stagedDylibPath = GnoixWorkerStageDylibIntoLPContainer(dylibPath, workerStatusPath, &stagedHotSpotDir);
+        if (stagedDylibPath.length == 0) {
+            GnoixWorkerAppendStatus(workerStatusPath, @"stage_failed");
+            GnoixGuestBootLog(@"❌ [Worker] 暂存 dylib 到 LP 容器失败: %@", dylibPath);
+            _exit(5);
+        }
+        if (stagedHotSpotDir.length > 0) {
+            setenv("GNOIX_WORKER_HOTSPOT_DIR", stagedHotSpotDir.fileSystemRepresentation, 1);
+        }
+        GnoixWorkerAppendStatus(workerStatusPath, [NSString stringWithFormat:@"stage_ok:%@", stagedDylibPath.lastPathComponent]);
+        GnoixWorkerAppendStatus(workerStatusPath, [NSString stringWithFormat:@"dlopen_begin:%@", stagedDylibPath.lastPathComponent]);
+        void *handle = dlopen(stagedDylibPath.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
+        if (!handle) {
+            const char *dlErr = dlerror();
+            NSString *errMsg = dlErr ? @(dlErr) : @"unknown";
+            GnoixWorkerAppendStatus(workerStatusPath, [NSString stringWithFormat:@"dlopen_failed:%@", errMsg]);
+            GnoixGuestBootLog(@"❌ [Worker] dlopen 失败: %@", errMsg);
+            _exit(3);
+        }
+        typedef int (*GnoixWorkerEntryFn)(const char *configJSON, int jitEnabled, int hasTXM);
+        GnoixWorkerEntryFn entry = (GnoixWorkerEntryFn)dlsym(handle, entrySym.UTF8String);
+        if (!entry) {
+            GnoixWorkerAppendStatus(workerStatusPath, [NSString stringWithFormat:@"dlsym_failed:%@", entrySym]);
+            GnoixGuestBootLog(@"❌ [Worker] dlsym 找不到入口符号: %@", entrySym);
+            _exit(4);
+        }
+        int jitReady = GnoixGuestIsJITEnabled() ? 1 : 0;
+        GnoixWorkerAppendStatus(workerStatusPath, [NSString stringWithFormat:@"entry_begin:jit=%d,txm=%d", jitReady, hasTXM ? 1 : 0]);
+        int rc = entry(configJSON.UTF8String ?: "{}", jitReady, hasTXM ? 1 : 0);
+        GnoixWorkerAppendStatus(workerStatusPath, [NSString stringWithFormat:@"entry_exit:%d", rc]);
+        GnoixGuestBootLog(@"🏁 [Worker] 入口函数返回 %d", rc);
+        _exit(rc);
+    }
+
     GnoixGuestBootLog(@"环境变量就绪 LC_HOME_PATH=%@", lcHomePath);
+    if ([lcHomePath isKindOfClass:[NSString class]] && lcHomePath.length > 0) {
+        NSString *lpCrashPath = [[lcHomePath stringByAppendingPathComponent:@"Documents"] stringByAppendingPathComponent:@"GnoixLiveProcessCrash.txt"];
+        lp_install_crash_handler(lpCrashPath);
+        NSArray<NSString *> *tweakEntries = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:[lcHomePath stringByAppendingPathComponent:@"Documents/Tweaks"] error:nil];
+        GnoixGuestBootLog(@"🧪 多任务 Tweaks 目录条目数=%lu [%@]", (unsigned long)tweakEntries.count, [tweakEntries componentsJoinedByString:@","]);
+    }
 
     // 2.1 注册客态静态快照响应（宿主卡片切换器打开时按会话点名请求）
     GnoixSnapshotInstallResponder(appInfo, lcHomePath);
@@ -482,10 +1472,15 @@ int LiveProcessMain(int argc, char *argv[]) {
     // 2.3 远程控制侧车：在客态里开 127.0.0.1:8850，宿主 MCP 通过它读取控件树、点击、截图、OCR
     GnoixGuestStartSidecar();
 
-    // 3. 写入官方标准启动凭据至 NSUserDefaults（同时同步到 App Group 的 lcSharedDefaults，
-    //    因为官方 LCSharedUtils.certificatePassword 优先读 lcSharedDefaults，新装首次未走过单开时该库为空，
-    //    会导致 iOS 26+ 误报 "JITLess mode is required since iOS 26"）
-    NSUserDefaults *lcUserDefaults = NSUserDefaults.standardUserDefaults;
+    // 3. 写入官方标准启动凭据至宿主域 defaults，并把 lcSharedDefaults / certificatePassword 固定到该对象。
+    //    原因：NUDGuestHooksInit 会替换 [NSUserDefaults standardUserDefaults] 为客态域；
+    //    若 lcSharedDefaults 动态返回 standardUserDefaults 或无 App Group 时落到空 suite，
+    //    官方 LCSharedUtils.certificatePassword 会读不到密码，iOS 26+ 误报 "JITLess mode is required since iOS 26"。
+    static NSUserDefaults *gLPHostDefaults = nil;
+    if (!gLPHostDefaults) {
+        gLPHostDefaults = [NSUserDefaults standardUserDefaults];
+    }
+    NSUserDefaults *lcUserDefaults = gLPHostDefaults;
     if (appInfo[@"hostUrlScheme"])         [lcUserDefaults setObject:appInfo[@"hostUrlScheme"] forKey:@"hostUrlScheme"];
     if (appInfo[@"launchAppUrlScheme"])    [lcUserDefaults setObject:appInfo[@"launchAppUrlScheme"] forKey:@"launchAppUrlScheme"];
     if (appInfo[@"selected"])              [lcUserDefaults setObject:appInfo[@"selected"] forKey:@"selected"];
@@ -496,12 +1491,25 @@ int LiveProcessMain(int argc, char *argv[]) {
     [lcUserDefaults synchronize];
 
     SEL sharedDefaultsSel = sel_registerName("lcSharedDefaults");
-    if ([NSUserDefaults respondsToSelector:sharedDefaultsSel]) {
-        NSUserDefaults *sharedDefaults = ((NSUserDefaults *(*)(id, SEL))objc_msgSend)([NSUserDefaults class], sharedDefaultsSel);
-        if (sharedDefaults && sharedDefaults != lcUserDefaults) {
-            if (appInfo[@"LCCertificateData"])     [sharedDefaults setObject:appInfo[@"LCCertificateData"] forKey:@"LCCertificateData"];
-            if (appInfo[@"LCCertificatePassword"]) [sharedDefaults setObject:appInfo[@"LCCertificatePassword"] forKey:@"LCCertificatePassword"];
-            [sharedDefaults synchronize];
+    Method sharedDefaultsMethod = class_getClassMethod([NSUserDefaults class], sharedDefaultsSel);
+    if (sharedDefaultsMethod) {
+        method_setImplementation(sharedDefaultsMethod, imp_implementationWithBlock(^NSUserDefaults *(id self) {
+            return gLPHostDefaults;
+        }));
+    }
+    NSData *lpSnapshotCertData = appInfo[@"LCCertificateData"] ?: [gLPHostDefaults dataForKey:@"LCCertificateData"];
+    NSString *lpRawCertPass = appInfo[@"LCCertificatePassword"] ?: [gLPHostDefaults stringForKey:@"LCCertificatePassword"];
+    NSString *lpSnapshotCertPassword = (lpSnapshotCertData.length > 0)
+        ? [(lpRawCertPass ?: @"") copy]
+        : (lpRawCertPass.length > 0 ? [lpRawCertPass copy] : nil);
+    Class certSharedUtilsCls = objc_lookUpClass("LCSharedUtils");
+    if (certSharedUtilsCls) {
+        Method certPassMethod = class_getClassMethod(certSharedUtilsCls, sel_registerName("certificatePassword"));
+        if (certPassMethod) {
+            method_setImplementation(certPassMethod, imp_implementationWithBlock(^NSString *(id self) {
+                (void)self;
+                return lpSnapshotCertPassword;
+            }));
         }
     }
 
@@ -524,6 +1532,10 @@ int LiveProcessMain(int argc, char *argv[]) {
             }
         }
     }
+    GnoixReportLPContainerStorageAsync(lcHomePath, NO);
+
+    // 4.5 安装多任务客态转屏请求桥接（必须在 LiveContainerMain 启动客态 UI 前完成）
+    gnoix_guest_install_orientation_hooks(appInfo, lcHomePath);
 
     // 5. 屏蔽 containerLock.plist 跨会话残留锁误杀
     Class lcSharedUtilsCls = objc_lookUpClass("LCSharedUtils");
@@ -545,7 +1557,8 @@ int LiveProcessMain(int argc, char *argv[]) {
                          stringByAppendingPathComponent:@".gnoix_jit_abort"];
         }
         GnoixGuestBootLog(@"⚡️ [多任务JIT] 等待宿主挂载 debug_proxy / TXM 调试器 (pid=%d)...", getpid());
-        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:8.0];
+        // 首次运行可能触发宿主自动下载并挂载 DDI（约 20MB），放宽到 60s；失败时宿主会写 abort 标记立即中止
+        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:60.0];
         BOOL aborted = NO;
         while (!GnoixGuestIsJITEnabled() && [deadline timeIntervalSinceNow] > 0) {
             if (abortPath && access(abortPath.fileSystemRepresentation, F_OK) == 0) {
@@ -559,7 +1572,7 @@ int LiveProcessMain(int argc, char *argv[]) {
         } else if (aborted) {
             GnoixGuestBootLog(@"⚠️ [多任务JIT] 收到宿主挂载失败中止信号 (.gnoix_jit_abort)，继续按降级路径启动");
         } else {
-            GnoixGuestBootLog(@"⚠️ [多任务JIT] 等待宿主 JIT 挂载超时 (8s)，继续启动客态应用");
+            GnoixGuestBootLog(@"⚠️ [多任务JIT] 等待宿主 JIT 挂载超时 (60s)，继续启动客态应用");
         }
     }
 

@@ -59,18 +59,9 @@ struct IPAMarketView: View {
     var body: some View {
         NavigationStack {
             ZStack {
-                Color(.systemGroupedBackground)
-                    .ignoresSafeArea()
-                
-                VStack(spacing: 0) {
-                    // 1. 源切换栏 (AltStore 风格源胶囊选择)
-                    sourceTabBar
-                        .padding(.vertical, 8)
-                        .background(Color(.secondarySystemGroupedBackground).opacity(0.95))
-                    
-                    // 2. 应用列表
-                    contentList
-                }
+                // 应用列表（源切换栏随列表滚动，顶部无硬分割线，触发系统原生顶部渐进模糊）
+                contentList
+                    .gnoixAmbientBackground(tint: .cyan)
                 
                 // 自定义美化居中安装目标弹窗
                 if showInstallTargetDialog, let app = pendingInstallApp {
@@ -143,35 +134,26 @@ struct IPAMarketView: View {
             .navigationTitle("商店")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                // 左上角商店图标 (可点击筛选更新，右上角红标提示更新数量)
+                // 左上角下载管理中心常驻入口（有活跃/暂停任务时右上角提示数量）
                 ToolbarItem(placement: .navigationBarLeading) {
+                    let activeCount = downloadManager.activeTaskList.count
                     Button {
-                        let gen = UIImpactFeedbackGenerator(style: .medium)
-                        gen.prepare()
-                        gen.impactOccurred()
-                        withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
-                            filterOnlyUpdates.toggle()
-                        }
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        showingDownloadCenter = true
                     } label: {
                         ZStack {
-                            // 1. 图标绝对居中
-                            Image(systemName: filterOnlyUpdates ? "arrow.triangle.2.circlepath.circle.fill" : "bag.fill")
-                                .font(.system(size: 16.5, weight: .bold))
-                                .foregroundStyle(
-                                    filterOnlyUpdates
-                                        ? AnyShapeStyle(Color.purple)
-                                        : AnyShapeStyle(LinearGradient(colors: [.purple, .indigo], startPoint: .topLeading, endPoint: .bottomTrailing))
-                                )
+                            Image(systemName: activeCount > 0 ? "arrow.down.circle.fill" : "arrow.down.circle")
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundColor(.accentColor)
                                 .frame(width: 26, height: 26)
-                            
-                            // 2. 数量角标 (在容器范围内自然浮于右上角，防裁切)
-                            if updateAvailableCount > 0 {
-                                Text(updateAvailableCount > 99 ? "99+" : "\(updateAvailableCount)")
+
+                            if activeCount > 0 {
+                                Text(activeCount > 99 ? "99+" : "\(activeCount)")
                                     .font(.system(size: 9.5, weight: .heavy))
                                     .foregroundColor(.white)
                                     .padding(.horizontal, 4)
                                     .frame(minWidth: 16, minHeight: 16)
-                                    .background(Color.red)
+                                    .background(Color.accentColor)
                                     .clipShape(Capsule())
                                     .overlay(
                                         Capsule().stroke(Color(UIColor.systemBackground), lineWidth: 1.5)
@@ -184,28 +166,23 @@ struct IPAMarketView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(NoClipNavButtonStyle())
-                    .accessibilityLabel(filterOnlyUpdates ? "显示全部应用" : "筛选有更新的应用 (\(updateAvailableCount)个)")
+                    .accessibilityLabel("下载管理中心")
                 }
-                
+
                 ToolbarItem(placement: .navigationBarTrailing) {
                     HStack(spacing: 12) {
-                        // 源管理按钮 (仿 AltStore Sources)
                         Button {
                             showingSourcesSheet = true
                         } label: {
                             Image(systemName: "square.stack.3d.up.fill")
                                 .font(.system(size: 16))
-                                .foregroundColor(.purple)
+                                .foregroundColor(.accentColor)
                         }
-                        
-                        Button {
+
+                        Button("完成") {
                             dismiss()
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 20))
-                                .symbolRenderingMode(.hierarchical)
-                                .foregroundStyle(.secondary)
                         }
+                        .fontWeight(.semibold)
                     }
                 }
             }
@@ -231,7 +208,7 @@ struct IPAMarketView: View {
                     app: app,
                     onInstallClick: { targetApp in
                         selectedAppForDetail = nil
-                        if AutoSignManager.shared.hasCustomCertificate {
+                        if AutoSignManager.shared.isAdHocDirectSignMode && AutoSignManager.shared.availableSigningRoutes.count <= 1 {
                             downloadManager.startDownloadAndInstall(app: targetApp, destination: .springboard)
                         } else {
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
@@ -292,9 +269,10 @@ struct IPAMarketView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 // 全部源
-                let isAllSelected = service.selectedSourceID == nil || service.selectedSourceID == "all"
+                let isAllSelected = !filterOnlyUpdates && (service.selectedSourceID == nil || service.selectedSourceID == "all")
                 Button {
                     withAnimation(.spring(response: 0.3, dampingFraction: 0.75)) {
+                        filterOnlyUpdates = false
                         service.selectedSourceID = "all"
                     }
                     Task {
@@ -309,19 +287,47 @@ struct IPAMarketView: View {
                             .font(.system(size: 12.5, weight: isAllSelected ? .semibold : .regular))
                     }
                     .padding(.horizontal, 11)
-                    .padding(.vertical, 5)
+                    .padding(.vertical, 6)
                     .background(
-                        Capsule().fill(isAllSelected ? Color.purple : Color(.tertiarySystemFill))
+                        Capsule().fill(isAllSelected ? Color.accentColor : GnoixDS.cardSurface)
+                    )
+                    .overlay(
+                        Capsule().strokeBorder(isAllSelected ? Color.clear : GnoixDS.cardBorder, lineWidth: 0.6)
                     )
                     .foregroundColor(isAllSelected ? .white : .primary)
                 }
                 .buttonStyle(.plain)
+
+                // 可更新筛选胶囊（有可更新应用或当前正在筛选时清晰呈现）
+                if updateAvailableCount > 0 || filterOnlyUpdates {
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        withAnimation(.spring(response: 0.3, dampingFraction: 0.78)) {
+                            filterOnlyUpdates.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text("可更新 \(updateAvailableCount)")
+                                .font(.system(size: 12.5, weight: .semibold))
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5)
+                        .background(
+                            Capsule().fill(filterOnlyUpdates ? Color.accentColor : Color.accentColor.opacity(0.12))
+                        )
+                        .foregroundColor(filterOnlyUpdates ? .white : .accentColor)
+                    }
+                    .buttonStyle(.plain)
+                }
                 
                 // 各个已启用的源
                 ForEach(sourceManager.sources.filter { $0.isEnabled }) { src in
-                    let isSelected = service.selectedSourceID == src.id
+                    let isSelected = !filterOnlyUpdates && service.selectedSourceID == src.id
                     Button {
                         withAnimation(.spring(response: 0.3, dampingFraction: 0.75)) {
+                            filterOnlyUpdates = false
                             service.selectedSourceID = src.id
                         }
                         Task {
@@ -336,9 +342,12 @@ struct IPAMarketView: View {
                                 .font(.system(size: 12.5, weight: isSelected ? .semibold : .regular))
                         }
                         .padding(.horizontal, 11)
-                        .padding(.vertical, 5)
+                        .padding(.vertical, 6)
                         .background(
-                            Capsule().fill(isSelected ? Color.purple : Color(.tertiarySystemFill))
+                            Capsule().fill(isSelected ? Color.accentColor : GnoixDS.cardSurface)
+                        )
+                        .overlay(
+                            Capsule().strokeBorder(isSelected ? Color.clear : GnoixDS.cardBorder, lineWidth: 0.6)
                         )
                         .foregroundColor(isSelected ? .white : .primary)
                     }
@@ -355,10 +364,10 @@ struct IPAMarketView: View {
         HStack(spacing: 8) {
             Image(systemName: "arrow.triangle.2.circlepath")
                 .font(.system(size: 12, weight: .bold))
-                .foregroundColor(.purple)
+                .foregroundColor(.accentColor)
             Text("仅显示有更新的应用 (\(displayedApps.count))")
                 .font(.system(size: 12.5, weight: .semibold))
-                .foregroundColor(.purple)
+                .foregroundColor(.accentColor)
             Spacer()
             Button {
                 withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
@@ -376,7 +385,7 @@ struct IPAMarketView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
-        .background(Color.purple.opacity(0.1))
+        .background(Color.accentColor.opacity(0.10))
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .padding(.horizontal, 16)
         .padding(.top, 4)
@@ -393,7 +402,7 @@ struct IPAMarketView: View {
             HStack(spacing: 10) {
                 ProgressView()
                     .scaleEffect(0.85)
-                    .tint(.purple)
+                    .tint(.accentColor)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(downloadManager.activeTaskTitle ?? "后台下载中...")
                         .font(.caption.bold())
@@ -402,18 +411,25 @@ struct IPAMarketView: View {
                         .truncationMode(.middle)
                     Text("点击查看每个下载、切换加速节点或管理任务")
                         .font(.system(size: 10))
-                        .foregroundColor(.purple)
+                        .foregroundColor(.accentColor)
                         .lineLimit(1)
                 }
                 Spacer()
                 Image(systemName: "chevron.right")
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(.purple.opacity(0.8))
+                    .foregroundColor(.accentColor.opacity(0.8))
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
-            .background(Color.purple.opacity(0.12))
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color.accentColor.opacity(0.08))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(Color.accentColor.opacity(0.18), lineWidth: 0.5)
+            )
             .padding(.horizontal, 16)
             .padding(.top, 4)
             .animation(.easeInOut(duration: 0.25), value: downloadManager.activeTaskTitle)
@@ -422,19 +438,17 @@ struct IPAMarketView: View {
     }
 
     private var contentList: some View {
-        VStack(spacing: 0) {
-            // 横幅固定在滚动区外，避免下载状态变化导致 LazyVStack 结构性重排、
-            // 把用户正在浏览的列表顶走或跳到最底部。
-            if filterOnlyUpdates {
-                updateFilterBanner
-            }
-            if downloadManager.isAnyTaskRunning {
-                downloadBanner
-            }
+        ScrollView {
+            // 使用普通 VStack 承载内部 LazyVGrid，避免双层 Lazy 容器嵌套并在任务结束收起顶部横幅时引发滚动偏移错乱
+            VStack(spacing: 12) {
+                sourceTabBar
+                    .padding(.top, 4)
 
-            ScrollView {
-                LazyVStack(spacing: 12) {
-                    if service.isLoading && service.apps.isEmpty {
+                if filterOnlyUpdates {
+                    updateFilterBanner
+                }
+
+                if service.isLoading && service.apps.isEmpty {
                     VStack(spacing: 14) {
                         ProgressView()
                             .scaleEffect(1.2)
@@ -460,7 +474,7 @@ struct IPAMarketView: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .buttonBorderShape(.capsule)
-                        .tint(.purple)
+                        .tint(.accentColor)
                     }
                     .frame(maxWidth: .infinity, minHeight: 280)
                     .padding()
@@ -486,7 +500,7 @@ struct IPAMarketView: View {
                             }
                             .buttonStyle(.borderedProminent)
                             .buttonBorderShape(.capsule)
-                            .tint(.purple)
+                            .tint(.accentColor)
                             .padding(.top, 4)
                         }
                         .frame(maxWidth: .infinity, minHeight: 280)
@@ -503,15 +517,17 @@ struct IPAMarketView: View {
                         .frame(maxWidth: .infinity, minHeight: 280)
                     }
                 } else {
+                    let isShowingAllSources = (service.selectedSourceID == nil || service.selectedSourceID == "all")
                     LazyVGrid(columns: columns, spacing: 12) {
                         ForEach(displayedApps) { app in
                             MarketAppRowCard(
                                 app: app,
+                                showSourceBadge: isShowingAllSources,
                                 onCardClick: {
                                     selectedAppForDetail = app
                                 },
                                 onInstallClick: {
-                                    if AutoSignManager.shared.hasCustomCertificate {
+                                    if AutoSignManager.shared.isAdHocDirectSignMode && AutoSignManager.shared.availableSigningRoutes.count <= 1 {
                                         downloadManager.startDownloadAndInstall(app: app, destination: .springboard)
                                     } else {
                                         pendingInstallApp = app
@@ -559,11 +575,22 @@ struct IPAMarketView: View {
             }
             .padding(.bottom, 24)
         }
+        .scrollDismissesKeyboard(.interactively)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            Group {
+                if downloadManager.isAnyTaskRunning {
+                    downloadBanner
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .padding(.bottom, 8)
+            .animation(.spring(response: 0.35, dampingFraction: 0.85), value: downloadManager.isAnyTaskRunning)
+        }
         .refreshable {
             let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : searchQuery
             await service.refresh(sourceID: service.selectedSourceID, query: q)
         }
-        }
+        .gnoixSoftTopScrollEdge()
     }
 }
 
@@ -588,6 +615,7 @@ private struct CustomInstallTargetModal: View {
 // MARK: - 应用卡片行组件 (展示来源角标)
 private struct MarketAppRowCard: View {
     let app: IPAMarketApp
+    let showSourceBadge: Bool
     let onCardClick: () -> Void
     let onInstallClick: () -> Void
     
@@ -596,63 +624,66 @@ private struct MarketAppRowCard: View {
     @ObservedObject private var autoSignManager = AutoSignManager.shared
     
     var body: some View {
-        Button(action: onCardClick) {
-            HStack(spacing: 12) {
-                // 图标 (本地磁盘持久化缓存 + 占位图)
-                MarketAppIconView(url: app.fullCoverURL, size: 56, cornerRadius: 13)
-                
-                // 详情
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(app.title)
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
+        HStack(spacing: 12) {
+            Button(action: onCardClick) {
+                HStack(spacing: 12) {
+                    // 图标 (本地磁盘持久化缓存 + 占位图)
+                    MarketAppIconView(url: app.fullCoverURL, size: 56, cornerRadius: 13)
                     
-                    Text(app.detail?.isEmpty == false ? app.detail! : (app.isGame ? "热门游戏" : "精选应用"))
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    
-                    HStack(spacing: 5) {
-                        Text(app.formattedSize)
-                            .font(.system(size: 10, weight: .medium))
+                    // 详情
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(app.title)
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        
+                        Text(app.detail?.isEmpty == false ? app.detail! : (app.isGame ? "热门游戏" : "精选应用"))
+                            .font(.system(size: 12))
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
                         
-                        Text("•")
-                            .font(.system(size: 9))
-                            .foregroundStyle(.tertiary)
-                        
-                        // 所属源微标
-                        Text(app.sourceName)
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundColor(.purple)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Color.purple.opacity(0.1))
-                            .clipShape(Capsule())
-                        
-                        if let ver = app.version, !ver.isEmpty {
-                            Text("•")
-                                .font(.system(size: 9))
-                                .foregroundStyle(.tertiary)
-                            Text("v\(ver)")
-                                .font(.system(size: 10))
+                        HStack(spacing: 5) {
+                            Text(app.formattedSize)
+                                .font(.system(size: 10, weight: .medium))
                                 .foregroundStyle(.secondary)
+                            
+                            if showSourceBadge {
+                                Text("•")
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(.tertiary)
+                                
+                                // 所属源微标（仅在全部源列表展示，切入单源后隐藏减少冗余）
+                                Text(app.sourceName)
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .foregroundColor(.accentColor)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Color.accentColor.opacity(0.10))
+                                    .clipShape(Capsule())
+                            }
+                            
+                            if let ver = app.version, !ver.isEmpty {
+                                Text("•")
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(.tertiary)
+                                Text("v\(ver)")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     }
+                    
+                    Spacer(minLength: 4)
                 }
-                
-                Spacer()
-                
-                // 安装操作状态按钮
-                installActionArea
+                .contentShape(Rectangle())
             }
-            .padding(12)
-            .background(Color(.secondarySystemGroupedBackground))
-            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .shadow(color: .black.opacity(0.03), radius: 3, x: 0, y: 1.5)
+            .buttonStyle(.plain)
+            
+            // 独立安装操作区（与外层详情点击彻底分离，消除嵌套 Button 手势冲突）
+            installActionArea
         }
-        .buttonStyle(.plain)
+        .padding(12)
+        .gnoixCard(radius: GnoixDS.rowCardRadius)
     }
     
     @ViewBuilder
@@ -669,7 +700,7 @@ private struct MarketAppRowCard: View {
             case .updateAvailable(_, _, let destination):
                 // 有更新：一键更新！
                 Button {
-                    let targetDest = autoSignManager.hasCustomCertificate ? .springboard : destination
+                    let targetDest = autoSignManager.isAdHocDirectSignMode ? .springboard : destination
                     let borrowedID = (targetDest == .springboard)
                         ? MarketAppInstallHelper.matchedSideloadedBundleID(for: app, sideloadedApps: autoSignManager.sideloadedApps)
                         : nil
@@ -694,10 +725,10 @@ private struct MarketAppRowCard: View {
             case .installed(_, let destination):
                 // 已安装：已安装按钮 (支持在沙盒启动或重新安装)
                 Button {
-                    if !autoSignManager.hasCustomCertificate && destination == .sandbox, let containerApp = containerManager.installedApps.first(where: {
+                    if !autoSignManager.isAdHocDirectSignMode && destination == .sandbox, let containerApp = containerManager.installedApps.first(where: {
                         ($0.bundleId.caseInsensitiveCompare(app.bundleID ?? "") == .orderedSame) || ($0.name == app.title)
                     }) {
-                        containerManager.launchApp(containerApp, withJIT: false)
+                        GnoixContainerService.shared.launchApp(containerApp, withJIT: false)
                     } else {
                         onInstallClick()
                     }
@@ -720,11 +751,11 @@ private struct MarketAppRowCard: View {
                     } label: {
                         Label("重新安装", systemImage: "arrow.clockwise")
                     }
-                    if !autoSignManager.hasCustomCertificate && destination == .sandbox, let containerApp = containerManager.installedApps.first(where: {
+                    if !autoSignManager.isAdHocDirectSignMode && destination == .sandbox, let containerApp = containerManager.installedApps.first(where: {
                         ($0.bundleId.caseInsensitiveCompare(app.bundleID ?? "") == .orderedSame) || ($0.name == app.title)
                     }) {
                         Button {
-                            containerManager.launchApp(containerApp, withJIT: false)
+                            GnoixContainerService.shared.launchApp(containerApp, withJIT: false)
                         } label: {
                             Label("在沙盒中启动", systemImage: "play.circle")
                         }
@@ -740,23 +771,20 @@ private struct MarketAppRowCard: View {
             } label: {
                 ZStack {
                     Circle()
-                        .stroke(Color.purple.opacity(0.15), lineWidth: 3.5)
+                        .stroke(Color.accentColor.opacity(0.15), lineWidth: 3.5)
                     Circle()
                         .trim(from: 0, to: CGFloat(max(0.05, progress)))
-                        .stroke(
-                            LinearGradient(colors: [.purple, .indigo], startPoint: .topLeading, endPoint: .bottomTrailing),
-                            style: StrokeStyle(lineWidth: 3.5, lineCap: .round)
-                        )
+                        .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 3.5, lineCap: .round))
                         .rotationEffect(.degrees(-90))
                         .animation(.linear(duration: 0.2), value: progress)
                     
                     VStack(spacing: 0.5) {
                         Image(systemName: "pause.fill")
                             .font(.system(size: 8, weight: .bold))
-                            .foregroundStyle(.purple)
+                            .foregroundStyle(Color.accentColor)
                         Text("\(Int(progress * 100))%")
                             .font(.system(size: 8, weight: .bold))
-                            .foregroundStyle(.purple)
+                            .foregroundStyle(Color.accentColor)
                     }
                 }
                 .frame(width: 36, height: 36)
@@ -819,13 +847,13 @@ private struct MarketAppRowCard: View {
             HStack(spacing: 4) {
                 ProgressView()
                     .scaleEffect(0.65)
-                    .tint(.purple)
+                    .tint(.accentColor)
                 Text("安装中")
                     .font(.system(size: 11, weight: .bold))
-                    .foregroundStyle(.purple)
+                    .foregroundStyle(Color.accentColor)
             }
             .frame(width: 66, height: 32)
-            .background(Color.purple.opacity(0.12))
+            .background(Color.accentColor.opacity(0.12))
             .clipShape(Capsule())
         case .installed:
             HStack(spacing: 3) {
@@ -857,11 +885,9 @@ private struct MarketAppRowCard: View {
                 .font(.system(size: 13, weight: .bold))
                 .foregroundStyle(.white)
                 .frame(width: 66, height: 32)
-                .background(
-                    LinearGradient(colors: [.purple, .indigo], startPoint: .topLeading, endPoint: .bottomTrailing)
-                )
+                .background(Color.accentColor)
                 .clipShape(Capsule())
-                .shadow(color: .purple.opacity(0.25), radius: 3, x: 0, y: 1.5)
+                .shadow(color: Color.accentColor.opacity(0.22), radius: 3, x: 0, y: 1.5)
         }
         .buttonStyle(.plain)
     }
@@ -893,10 +919,10 @@ private struct MarketAppDetailSheet: View {
                             HStack(spacing: 6) {
                                 Text(app.sourceName)
                                     .font(.caption.bold())
-                                    .foregroundColor(.purple)
+                                    .foregroundColor(.accentColor)
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
-                                    .background(Color.purple.opacity(0.12))
+                                    .background(Color.accentColor.opacity(0.12))
                                     .clipShape(Capsule())
                                 
                                 Text(app.categoryName)
@@ -957,7 +983,7 @@ private struct MarketAppDetailSheet: View {
                             Spacer()
                             Text(app.sourceName)
                                 .fontWeight(.medium)
-                                .foregroundColor(.purple)
+                                .foregroundColor(.accentColor)
                         }
                         .font(.subheadline)
                         
@@ -1053,7 +1079,7 @@ private struct MarketAppDetailSheet: View {
             case .updateAvailable(let installedVer, let latestVer, let destination):
                 Button {
                     dismiss()
-                    let targetDest = autoSignManager.hasCustomCertificate ? .springboard : destination
+                    let targetDest = autoSignManager.isAdHocDirectSignMode ? .springboard : destination
                     let borrowedID = (targetDest == .springboard)
                         ? MarketAppInstallHelper.matchedSideloadedBundleID(for: app, sideloadedApps: autoSignManager.sideloadedApps)
                         : nil
@@ -1074,12 +1100,12 @@ private struct MarketAppDetailSheet: View {
                 }
             case .installed(let version, let destination):
                 HStack(spacing: 12) {
-                    if !autoSignManager.hasCustomCertificate && destination == .sandbox, let containerApp = containerManager.installedApps.first(where: {
+                    if !autoSignManager.isAdHocDirectSignMode && destination == .sandbox, let containerApp = containerManager.installedApps.first(where: {
                         ($0.bundleId.caseInsensitiveCompare(app.bundleID ?? "") == .orderedSame) || ($0.name == app.title)
                     }) {
                         Button {
                             dismiss()
-                            containerManager.launchApp(containerApp, withJIT: false)
+                            GnoixContainerService.shared.launchApp(containerApp, withJIT: false)
                         } label: {
                             HStack(spacing: 6) {
                                 Image(systemName: "play.circle.fill")
@@ -1121,9 +1147,9 @@ private struct MarketAppDetailSheet: View {
                     .foregroundColor(.white)
                     .frame(maxWidth: .infinity)
                     .frame(height: 48)
-                    .background(LinearGradient(colors: [.purple, .indigo], startPoint: .leading, endPoint: .trailing))
+                    .background(Color.accentColor)
                     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .shadow(color: .purple.opacity(0.3), radius: 6, x: 0, y: 3)
+                    .shadow(color: Color.accentColor.opacity(0.25), radius: 6, x: 0, y: 3)
                 }
             }
         case .downloading(let progress, _, _, _):
@@ -1138,7 +1164,7 @@ private struct MarketAppDetailSheet: View {
                 .foregroundColor(.white)
                 .frame(maxWidth: .infinity)
                 .frame(height: 48)
-                .background(LinearGradient(colors: [.purple, .indigo], startPoint: .leading, endPoint: .trailing))
+                .background(Color.accentColor)
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
         case .paused(let progress, _, _):
@@ -1165,7 +1191,7 @@ private struct MarketAppDetailSheet: View {
             .foregroundColor(.white)
             .frame(maxWidth: .infinity)
             .frame(height: 48)
-            .background(Color.purple.opacity(0.7))
+            .background(Color.accentColor.opacity(0.75))
             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         case .installed:
             HStack(spacing: 6) {

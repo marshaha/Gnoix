@@ -45,7 +45,8 @@ protocol SigningBackend: AnyObject {
         pairingFile: PairingFile?,
         appName: String,
         keepExtensions: Bool,
-        allowedExtensionNames: Set<String>?
+        allowedExtensionNames: Set<String>?,
+        displayNameOverride: String?
     ) async throws -> (signedAppURL: URL, signedIPAURL: URL)
 
     func fetchRenewedProvisioningProfile(
@@ -84,7 +85,8 @@ extension SigningBackend {
             pairingFile: pairingFile,
             appName: appName,
             keepExtensions: keepExtensions,
-            allowedExtensionNames: nil
+            allowedExtensionNames: nil,
+            displayNameOverride: nil
         )
     }
 
@@ -154,7 +156,8 @@ final class OfficialSigningBackend: SigningBackend {
         pairingFile: PairingFile?,
         appName: String,
         keepExtensions: Bool,
-        allowedExtensionNames: Set<String>?
+        allowedExtensionNames: Set<String>?,
+        displayNameOverride: String?
     ) async throws -> (signedAppURL: URL, signedIPAURL: URL) {
         let metadata = try IPAParserService.shared.inspectIPA(at: ipaURL)
         if let pairingFile {
@@ -167,7 +170,8 @@ final class OfficialSigningBackend: SigningBackend {
             appName: appName.isEmpty ? metadata.appName : appName,
             originalBundleID: metadata.bundleID,
             keepExtensions: keepExtensions,
-            allowedExtensionNames: allowedExtensionNames
+            allowedExtensionNames: allowedExtensionNames,
+            displayNameOverride: displayNameOverride
         )
     }
 
@@ -178,7 +182,7 @@ final class OfficialSigningBackend: SigningBackend {
     ) async throws -> Data {
         let config = AutoSignConfig.loadCurrent()
         let (p12Data, p12Password, _) = try await AppleAuthService.shared.fetchOrCreateDevelopmentCertificateP12(
-            password: "password",
+            password: GnoixContainerManager.getOrCreateRandomJITLessPassword(),
             anisetteServerURL: config.anisetteServerURL
         )
         let (_, _, sha1) = GnoixContainerManager.getP12CertificateInfo(p12Data: p12Data, password: p12Password)
@@ -204,7 +208,7 @@ final class OfficialSigningBackend: SigningBackend {
     func exportCertificateConfig(appleID: String) async throws -> (certBase64: String, password: String) {
         let config = AutoSignConfig.loadCurrent()
         let (p12Data, p12Password, _) = try await AppleAuthService.shared.fetchOrCreateDevelopmentCertificateP12(
-            password: "password",
+            password: GnoixContainerManager.getOrCreateRandomJITLessPassword(),
             anisetteServerURL: config.anisetteServerURL
         )
         return (p12Data.base64EncodedString(), p12Password)

@@ -26,6 +26,22 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         _ = LanguageManager.shared
         _ = SystemLogManager.shared
         _ = UITabBarController.enableBottomTabBarOnPad
+        if #available(iOS 26.0, *) {
+            // iOS 26+ 保持原生 Liquid Glass，不覆写 UINavigationBarAppearance，配合 scrollEdgeEffectStyle(.soft) 实现柔和渐进模糊
+        } else {
+            let std = UINavigationBarAppearance()
+            std.configureWithDefaultBackground()
+            std.shadowColor = .clear
+            std.shadowImage = UIImage()
+            UINavigationBar.appearance().standardAppearance = std
+            UINavigationBar.appearance().compactAppearance = std
+
+            let edge = UINavigationBarAppearance()
+            edge.configureWithTransparentBackground()
+            edge.shadowColor = .clear
+            edge.shadowImage = UIImage()
+            UINavigationBar.appearance().scrollEdgeAppearance = edge
+        }
         UIApplication.enableMultitaskScreenInteractionTracking()
         UIApplication.setupSceneMultitaskingHooks()
         // 清理上一轮遗留的客态快照文件，并开始监听会话生命周期
@@ -61,6 +77,16 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         // 后台静默上报匿名日活心跳（仅每日 1 次随机匿名 UUID，供官网实时统计使用人数）
         GnoixUsageStatsService.shared.reportDailyActiveIfNeeded()
 
+        // 若本地存在未完成的后台下载元数据，冷启动即唤醒下载管理器重新接管 URLSession 后台任务
+        if MarketDownloadRegistry.hasPersistedMetadata() {
+            _ = IPAMarketDownloadManager.shared
+        }
+
+        // 尽早注册 Widget 音乐控制命令桥，保证后台被 Widget 按钮唤起时也能直接控制播放
+        Task { @MainActor in
+            GnoixWidgetSnapshotPublisher.shared.start()
+        }
+
         GnoixWriteContainerBootLog("AppDelegate.didFinishLaunching 完成")
         return true
     }
@@ -68,6 +94,14 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
     func application(_ application: UIApplication, performActionFor shortcutItem: UIApplicationShortcutItem, completionHandler: @escaping (Bool) -> Void) {
         let handled = ContainerShortcutManager.shared.handleShortcutItem(shortcutItem)
         completionHandler(handled)
+    }
+
+    func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String, completionHandler: @escaping () -> Void) {
+        if identifier == IPAMarketDownloadManager.backgroundSessionIdentifier {
+            IPAMarketDownloadManager.shared.handleBackgroundSessionEvents(completionHandler: completionHandler)
+        } else {
+            completionHandler()
+        }
     }
 
     /// 通知权限只需申请一次；延后到首次进入前台 1.5 秒，避免启动瞬间弹窗打断首屏
@@ -247,6 +281,10 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
     func application(_ app: UIApplication, open url: URL, options: [UIApplication.OpenURLOptionsKey: Any] = [:]) -> Bool {
         if url.host == "livecontainer-relaunch" {
             NSLog("[GnoixContainer] AppDelegate 收到自启交接信号: %@", url.absoluteString)
+            return true
+        }
+        if url.scheme?.lowercased() == "gnoix" && url.host?.lowercased() == "open-in-gnoix" {
+            AutoSignManager.shared.handleURLScheme(url: url)
             return true
         }
         if GnoixContainerManager.shared.handleLaunchURL(url) {

@@ -13,6 +13,17 @@ public struct AppUpdateModalView: View {
     @State private var showingNonStandardConfirmModal: Bool = false
     
     public init() {}
+
+    private var changelogLines: [String] {
+        let raw = updateService.updateInfo?.changelog ?? "包含稳定性提升与功能改进。"
+        return raw.components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    private var changelogText: String {
+        changelogLines.joined(separator: "\n")
+    }
     
     public var body: some View {
         ZStack {
@@ -89,14 +100,14 @@ public struct AppUpdateModalView: View {
                     }
                     
                     ScrollView {
-                        Text(updateService.updateInfo?.changelog ?? "包含稳定性提升与功能改进。")
+                        Text(changelogText)
                             .font(.system(size: 14))
                             .foregroundColor(.primary)
                             .lineSpacing(4)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(12)
                     }
-                    .frame(maxHeight: 160)
+                    .frame(maxHeight: 190)
                     .background(Color(UIColor.tertiarySystemGroupedBackground))
                     .cornerRadius(12)
                 }

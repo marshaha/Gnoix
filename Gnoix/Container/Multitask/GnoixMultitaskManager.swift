@@ -116,6 +116,30 @@ public enum GnoixMultitaskSwitcherForm: String, CaseIterable, Identifiable {
     }
 }
 
+public enum GnoixSidebarTriggerGuard: String, CaseIterable, Identifiable {
+    case standard = "standard"
+    case balanced = "balanced"
+    case strict = "strict"
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .standard: return "灵敏"
+        case .balanced: return "防误触（推荐）"
+        case .strict: return "严格（长按呼出）"
+        }
+    }
+
+    public var detail: String {
+        switch self {
+        case .standard: return "边缘轻滑或轻点液态边框立即呼出。"
+        case .balanced: return "收窄边缘热区并禁用轻点触发，需明确水平内滑或长按液态边框（0.35s）呼出。"
+        case .strict: return "禁用轻点与单指滑出，仅支持屏幕边缘或液态边框原位长按（0.45~0.5s）呼出（长按拖动可移位）。"
+        }
+    }
+}
+
 public enum GnoixBeadStyle: String, CaseIterable, Identifiable {
     case minimalLine = "minimalLine"
     case glassCapsule = "glassCapsule"
@@ -173,6 +197,7 @@ public final class GnoixMultitaskManager: NSObject, ObservableObject {
     public static let followSystemOrientationKey = "GnoixMultitask_FollowSystemOrientation"
     public static let singleTaskFollowSystemOrientationKey = "GnoixContainer_SingleTaskFollowSystemOrientation"
     public static let singleTaskQuickSwitcherKey = "GnoixContainer_SingleTaskQuickSwitcher"
+    public static let sidebarTriggerGuardKey = "GnoixContainer_SidebarTriggerGuard"
 
     @Published public private(set) var sessions: [GnoixMultitaskSession] = []
     @Published public private(set) var focusedSessionID: String?
@@ -315,6 +340,7 @@ public final class GnoixMultitaskManager: NSObject, ObservableObject {
     @Published public var switcherForm: GnoixMultitaskSwitcherForm {
         didSet {
             UserDefaults.standard.set(switcherForm.rawValue, forKey: Self.switcherFormKey)
+            syncSingleTaskSwitcherConfigToDisk(overwritePluginKeys: true)
         }
     }
 
@@ -393,6 +419,16 @@ public final class GnoixMultitaskManager: NSObject, ObservableObject {
         }
     }
 
+    /// 侧边栏与边缘手势防误触级别
+    @Published public var sidebarTriggerGuard: GnoixSidebarTriggerGuard {
+        didSet {
+            UserDefaults.standard.set(sidebarTriggerGuard.rawValue, forKey: Self.sidebarTriggerGuardKey)
+            syncSingleTaskSwitcherConfigToDisk(overwritePluginKeys: true)
+            GnoixMultitaskOverlayController.shared.refreshSidebarStyle()
+            GnoixMultitaskOverlayController.shared.refreshDockAppearance()
+        }
+    }
+
     private func hostMultitaskControlDirectoryURL() -> URL {
         let realDocsPath = LCMachOHelper.realHostDocumentsDirectory()
         let docsURL = realDocsPath.isEmpty
@@ -429,6 +465,10 @@ public final class GnoixMultitaskManager: NSObject, ObservableObject {
         }
 
         var lcDictChanged = !lcFileExisted
+        if overwritePluginKeys || lcDict["switcherForm"] == nil {
+            lcDict["switcherForm"] = switcherForm.rawValue
+            lcDictChanged = true
+        }
         if overwritePluginKeys || lcDict["sidebarStyle"] == nil {
             lcDict["sidebarStyle"] = sidebarStyle.rawValue
             lcDictChanged = true
@@ -441,6 +481,10 @@ public final class GnoixMultitaskManager: NSObject, ObservableObject {
             lcDict["collapsedOpacity"] = collapsedDockOpacity
             lcDictChanged = true
         }
+        if overwritePluginKeys || lcDict["sidebarTriggerGuard"] == nil {
+            lcDict["sidebarTriggerGuard"] = sidebarTriggerGuard.rawValue
+            lcDictChanged = true
+        }
         if overwritePluginKeys || lcDict["defaultFollowSystemOrientation"] == nil {
             lcDict["defaultFollowSystemOrientation"] = singleTaskFollowSystemOrientation
             lcDictChanged = true
@@ -449,6 +493,7 @@ public final class GnoixMultitaskManager: NSObject, ObservableObject {
         let effectiveSidebarStyle = (lcDict["sidebarStyle"] as? String) ?? sidebarStyle.rawValue
         let effectiveBeadStyle = (lcDict["beadStyle"] as? String) ?? beadStyle.rawValue
         let effectiveOpacity = (lcDict["collapsedOpacity"] as? Double) ?? collapsedDockOpacity
+        let effectiveGuard = (lcDict["sidebarTriggerGuard"] as? String) ?? sidebarTriggerGuard.rawValue
         let effectiveFollowRotate = (lcDict["defaultFollowSystemOrientation"] as? Bool) ?? singleTaskFollowSystemOrientation
 
         let configURL = hostMultitaskControlDirectoryURL().appendingPathComponent("single_task_quick_switcher.plist")
@@ -457,6 +502,7 @@ public final class GnoixMultitaskManager: NSObject, ObservableObject {
             "sidebarStyle": effectiveSidebarStyle,
             "beadStyle": effectiveBeadStyle,
             "collapsedDockOpacity": effectiveOpacity,
+            "sidebarTriggerGuard": effectiveGuard,
             "followSystemOrientation": effectiveFollowRotate
         ]
         if let data = try? PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0) {
@@ -610,6 +656,12 @@ public final class GnoixMultitaskManager: NSObject, ObservableObject {
             ? ud.bool(forKey: Self.singleTaskFollowSystemOrientationKey) : true
         self.enableSingleTaskQuickSwitcher = ud.object(forKey: Self.singleTaskQuickSwitcherKey) != nil
             ? ud.bool(forKey: Self.singleTaskQuickSwitcherKey) : true
+        if let rawGuard = ud.string(forKey: Self.sidebarTriggerGuardKey),
+           let parsedGuard = GnoixSidebarTriggerGuard(rawValue: rawGuard) {
+            self.sidebarTriggerGuard = parsedGuard
+        } else {
+            self.sidebarTriggerGuard = .balanced
+        }
         super.init()
         syncFollowSystemOrientationFlagToDisk()
         syncSingleTaskSwitcherConfigToDisk()
@@ -668,13 +720,21 @@ public final class GnoixMultitaskManager: NSObject, ObservableObject {
         autoEndPiP = true
         followSystemOrientation = false
         enableSingleTaskQuickSwitcher = true
+        sidebarTriggerGuard = .balanced
         UserDefaults.standard.removeObject(forKey: "GnoixMultitask_DockPinnedRight")
         UserDefaults.standard.removeObject(forKey: "GnoixMultitask_DockTopY")
         GnoixMultitaskOverlayController.shared.setDockEdgeHidden(false, animated: true)
     }
 
     public func activeSession(for app: ContainerAppItem) -> GnoixMultitaskSession? {
-        sessions.first { $0.id == app.dataUUID || $0.app.folderName == app.folderName }
+        // 只按 dataUUID 判重：同一 .app 的不同数据容器是不同账号实例，
+        // 按 folderName 判重会让第二个容器启动时聚焦第一个窗口，看起来像没隔离。
+        sessions.first { $0.id == app.dataUUID }
+    }
+
+    /// 同一 .app 文件夹下的全部会话（覆盖安装/删除时需要全部结束）
+    public func allSessions(forFolderName folderName: String) -> [GnoixMultitaskSession] {
+        sessions.filter { $0.app.folderName == folderName }
     }
 
     private func makeSceneViewController(app: ContainerAppItem, dataUUID: String) -> LCMultitaskSceneViewController {
@@ -698,7 +758,7 @@ public final class GnoixMultitaskManager: NSObject, ObservableObject {
         GnoixSwitcherPluginManager.shared.loadHostSwitcherPluginIfNeeded()
         GnoixMultitaskOverlayController.shared.ensureWindowAttached()
 
-        if let existing = sessions.first(where: { $0.id == dataUUID || $0.app.folderName == app.folderName }) {
+        if let existing = sessions.first(where: { $0.id == dataUUID }) {
             if let explicitMax = overrideMaximized, existing.isMaximized != explicitMax {
                 existing.isMaximized = explicitMax
                 existing.sceneVC.isNativeWindow = explicitMax
@@ -745,7 +805,7 @@ public final class GnoixMultitaskManager: NSObject, ObservableObject {
     }
 
     private func launchInNativeWindowMode(app: ContainerAppItem, dataUUID: String) {
-        if let existing = sessions.first(where: { $0.id == dataUUID || $0.app.folderName == app.folderName }) {
+        if let existing = sessions.first(where: { $0.id == dataUUID }) {
             openInNativeWindow(sessionID: existing.id)
             return
         }
@@ -1376,7 +1436,7 @@ public final class GnoixMultitaskManager: NSObject, ObservableObject {
         guard resolvedSessionID != nil || resolvedBundleId != nil else { return nil }
         let containerMgr = GnoixContainerManager.shared
         if containerMgr.installedApps.isEmpty {
-            containerMgr.scanInstalledApps()
+            GnoixContainerService.shared.scanInstalledApps()
         }
         guard let matchedApp = containerMgr.installedApps.first(where: { app in
             if let bid = resolvedBundleId, !bid.isEmpty, app.folderName == bid { return true }
@@ -1539,15 +1599,22 @@ extension GnoixMultitaskManager: AVPictureInPictureControllerDelegate {
 
 extension GnoixMultitaskManager {
     /// 读取子进程崩溃黑匣子 (由 LiveProcess 的 lp_recordCrashTrace 写入宿主 Documents)，
-    /// 把"猜原因"变成"看堆栈"，读取后立即清除以免下次误报。
+    /// 把"猜原因"变成"看堆栈"；同时归档到 Last 文件供「文件」App 排查。
     func consumeLiveProcessCrashTrace() -> String? {
         guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return nil }
         let url = docs.appendingPathComponent("GnoixLiveProcessCrash.txt")
         guard let raw = try? String(contentsOf: url, encoding: .utf8), !raw.isEmpty else { return nil }
-        try? FileManager.default.removeItem(at: url)
-        // 只取最近一次崩溃的头部摘要 (时间 / 原因 / 前几帧)，避免整段堆栈塞爆弹窗
+        // 保留原文件并归档副本，避免自动重启/下次会话清理后用户在 Files App 找不到崩溃堆栈。
+        let archiveURL = docs.appendingPathComponent("GnoixLiveProcessCrash_Last.txt")
+        try? raw.write(to: archiveURL, atomically: true, encoding: .utf8)
         let lines = raw.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
-        let head = lines.prefix(6).joined(separator: "\n")
+        let header = lines.filter {
+            $0.hasPrefix("💥") || $0.contains("[CRASH-CTX]") || $0.contains("[CRASH-DQ]")
+        }
+        let addrFrames = lines.filter { $0.hasPrefix("#") && $0.contains("img=") }.prefix(8)
+        let rawFrames = lines.filter { $0.hasPrefix("#") && !$0.contains("img=") }.prefix(10)
+        let selected = addrFrames.isEmpty ? Array(rawFrames) : Array(addrFrames)
+        let head = (header + selected).joined(separator: "\n")
         return head.isEmpty ? nil : head
     }
 }
@@ -1641,8 +1708,14 @@ extension GnoixMultitaskManager: LCMultitaskSceneDelegate {
                 let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
                 let jitAbortFile = docs?.appendingPathComponent("Data/Application/\(session.id)/.gnoix_jit_abort")
                 if let jf = jitAbortFile, FileManager.default.fileExists(atPath: jf.path) {
+                    let abortReason = ((try? String(contentsOf: jf, encoding: .utf8)) ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
                     try? FileManager.default.removeItem(at: jf)
-                    detail = "⚡️ 端内 JIT 激活未成功（系统拒绝或 CDTunnel 隧道被重置）。\n\n💡 解决方法：长按该应用图标，在设置菜单中切换为【免 JIT 容器模式】启动即可稳定运行。"
+                    if !abortReason.isEmpty && abortReason != "1" {
+                        detail = "⚡️ 端内 JIT 激活未成功：\n\(abortReason)\n\n💡 您也可以长按该应用图标，在设置菜单中切换为【免 JIT 容器模式】启动。"
+                    } else {
+                        detail = "⚡️ 端内 JIT 激活未成功（系统拒绝或 CDTunnel 隧道被重置）。\n\n💡 解决方法：长按该应用图标，在设置菜单中切换为【免 JIT 容器模式】启动即可稳定运行。"
+                    }
                 } else if let crashTrace = consumeLiveProcessCrashTrace() {
                     detail = crashTrace
                 } else if let rbsReason = vc.lastExitReason, !rbsReason.isEmpty {

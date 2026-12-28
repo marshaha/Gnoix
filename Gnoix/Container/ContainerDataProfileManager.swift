@@ -19,6 +19,8 @@ public struct ContainerDataProfile: Identifiable, Equatable {
     public let createdAt: TimeInterval
     public let isActive: Bool
     public let sizeBytes: Int64
+    public var isolateAppGroup: Bool = false
+    public var spoofIdentifierForVendor: Bool = false
 
     public var formattedSize: String {
         ByteCountFormatter.string(fromByteCount: sizeBytes, countStyle: .file)
@@ -41,24 +43,40 @@ public final class ContainerDataProfileManager {
             .appendingPathComponent(uuid, isDirectory: true)
     }
 
-    private func lcAppInfoURL(for app: ContainerAppItem) -> URL {
-        app.appURL.appendingPathComponent("LCAppInfo.plist")
-    }
-
-    private func readLCInfo(for app: ContainerAppItem) -> [String: Any] {
-        let url = lcAppInfoURL(for: app)
+    private func readContainerInfo(for uuid: String) -> [String: Any] {
+        let url = dataFolderURL(for: uuid).appendingPathComponent("LCContainerInfo.plist")
         guard let data = try? Data(contentsOf: url),
-              let dict = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else {
+              let dict = (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? [String: Any] else {
             return [:]
         }
         return dict
     }
 
-    private func writeLCInfo(_ dict: [String: Any], for app: ContainerAppItem) {
-        let url = lcAppInfoURL(for: app)
-        if let data = try? PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0) {
+    /// 逐容器隔离开关（写 LCContainerInfo.plist，LC 核心下次启动读取）。
+    /// 开启 App Group 隔离后客态读的是容器内独立目录，旧共享目录里的登录态不会带过来，需重新登录。
+    public func setIsolation(for uuid: String, isolateAppGroup: Bool? = nil, spoofIdentifierForVendor: Bool? = nil) {
+        var info = readContainerInfo(for: uuid)
+        if let isolateAppGroup { info["isolateAppGroup"] = isolateAppGroup }
+        if let spoofIdentifierForVendor {
+            info["spoofIdentifierForVendor"] = spoofIdentifierForVendor
+            if spoofIdentifierForVendor && ((info["spoofedIdentifierForVendor"] as? String) ?? "").isEmpty {
+                info["spoofedIdentifierForVendor"] = UUID().uuidString
+            }
+        }
+        let url = dataFolderURL(for: uuid).appendingPathComponent("LCContainerInfo.plist")
+        if let data = try? PropertyListSerialization.data(fromPropertyList: info, format: .binary, options: 0) {
             try? data.write(to: url, options: .atomic)
         }
+        NSLog("[DataProfile] 🔒 容器 %@ 隔离设置 isolateAppGroup=%@ spoofIDFV=%@", uuid,
+              String(describing: info["isolateAppGroup"]), String(describing: info["spoofIdentifierForVendor"]))
+    }
+
+    private func readLCInfo(for app: ContainerAppItem) -> [String: Any] {
+        GnoixContainerService.shared.readAppInfo(folderName: app.folderName) ?? [:]
+    }
+
+    private func writeLCInfo(_ dict: [String: Any], for app: ContainerAppItem) {
+        _ = GnoixContainerService.shared.writeAppInfo(folderName: app.folderName, info: dict)
     }
 
     private func ensureStandardSubdirectories(at containerURL: URL) {
@@ -107,12 +125,15 @@ public final class ContainerDataProfileManager {
             let name = (entry["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let createdAt = (entry["createdAt"] as? Double) ?? 0
             let size = directorySize(at: dataFolderURL(for: uuid))
+            let containerInfo = readContainerInfo(for: uuid)
             return ContainerDataProfile(
                 id: uuid,
                 name: (name?.isEmpty == false) ? name! : "数据容器",
                 createdAt: createdAt,
                 isActive: uuid == activeUUID,
-                sizeBytes: size
+                sizeBytes: size,
+                isolateAppGroup: (containerInfo["isolateAppGroup"] as? Bool) ?? false,
+                spoofIdentifierForVendor: (containerInfo["spoofIdentifierForVendor"] as? Bool) ?? false
             )
         }
     }
@@ -122,8 +143,11 @@ public final class ContainerDataProfileManager {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalName = trimmed.isEmpty ? "小号容器" : trimmed
         let newUUID = UUID().uuidString
-        let targetDir = dataFolderURL(for: newUUID)
-        ensureStandardSubdirectories(at: targetDir)
+        _ = try? GnoixContainerManager.createContainerDataDirectory(
+            uuid: newUUID,
+            bundleId: app.bundleId,
+            baseDirectory: documentsURL.appendingPathComponent("Data/Application", isDirectory: true)
+        )
 
         var info = readLCInfo(for: app)
         var rawList = info["GnoixDataContainers"] as? [[String: Any]] ?? []
@@ -146,11 +170,15 @@ public final class ContainerDataProfileManager {
 
     public func setActiveProfile(_ uuid: String, for app: ContainerAppItem) {
         guard !uuid.isEmpty else { return }
-        ensureStandardSubdirectories(at: dataFolderURL(for: uuid))
+        _ = try? GnoixContainerManager.createContainerDataDirectory(
+            uuid: uuid,
+            bundleId: app.bundleId,
+            baseDirectory: documentsURL.appendingPathComponent("Data/Application", isDirectory: true)
+        )
         var info = readLCInfo(for: app)
         info["LCDataUUID"] = uuid
         writeLCInfo(info, for: app)
-        GnoixContainerManager.shared.scanInstalledApps()
+        GnoixContainerService.shared.scanInstalledApps()
         NSLog("[DataProfile] 🔄 已切换《%@》默认数据容器为: %@", app.name, uuid)
     }
 
@@ -188,18 +216,25 @@ public final class ContainerDataProfileManager {
 
         clearIsolatedKeychain(for: uuid, app: app)
         try? FileManager.default.removeItem(at: dataFolderURL(for: uuid))
-        GnoixContainerManager.shared.scanInstalledApps()
+        GnoixContainerService.shared.scanInstalledApps()
         NSLog("[DataProfile] 🗑️ 已删除《%@》数据容器: %@", app.name, uuid)
         return true
     }
 
     public func launchProfileInMultitask(_ uuid: String, for app: ContainerAppItem) {
-        ensureStandardSubdirectories(at: dataFolderURL(for: uuid))
+        _ = try? GnoixContainerManager.createContainerDataDirectory(
+            uuid: uuid,
+            bundleId: app.bundleId,
+            baseDirectory: documentsURL.appendingPathComponent("Data/Application", isDirectory: true)
+        )
         if GnoixMultitaskManager.shared.isMultitaskSupported {
             GnoixMultitaskManager.shared.launchOrFocus(app: app, dataUUID: uuid)
         } else {
             setActiveProfile(uuid, for: app)
-            GnoixContainerManager.shared.launchApp(app)
+            let updatedApp = GnoixContainerManager.shared.installedApps.first(where: { $0.folderName == app.folderName && $0.dataUUID == uuid })
+                ?? GnoixContainerManager.shared.installedApps.first(where: { $0.folderName == app.folderName })
+                ?? app
+            GnoixContainerService.shared.launchApp(updatedApp)
         }
     }
 
@@ -210,6 +245,50 @@ public final class ContainerDataProfileManager {
         var removedCount = 0
         let fm = FileManager.default
         let containerURL = dataFolderURL(for: uuid)
+
+        // 对齐官方 LiveContainer LCUtils.removeAppKeychain(dataUUID:)：
+        // 客态 SecItem hook 会给写入的系统 Keychain 条目附加 alis = dataUUID，这里按同一标记清理，
+        // 覆盖隔离 Keychain 组中的真实登录态/加密密钥条目，而不仅是沙盒目录内的文件。
+        let officialSecClasses: [CFString] = [
+            kSecClassGenericPassword,
+            kSecClassInternetPassword,
+            kSecClassCertificate,
+            kSecClassKey,
+            kSecClassIdentity
+        ]
+        for secClass in officialSecClasses {
+            let refQuery: [String: Any] = [
+                kSecClass as String: secClass,
+                "alis": uuid,
+                kSecReturnPersistentRef as String: true,
+                kSecMatchLimit as String: kSecMatchLimitAll
+            ]
+            var refResult: CFTypeRef?
+            let copyStatus = SecItemCopyMatching(refQuery as CFDictionary, &refResult)
+            if copyStatus == errSecSuccess, let refs = refResult as? [Data], !refs.isEmpty {
+                for ref in refs {
+                    let delStatus = SecItemDelete([kSecValuePersistentRef as String: ref] as CFDictionary)
+                    if delStatus == errSecSuccess {
+                        removedCount += 1
+                    } else if delStatus != errSecItemNotFound {
+                        NSLog("[DataProfile] ⚠️ 按 persistentRef 清理 Keychain 条目失败 class=%@ status=%d", "\(secClass)", Int(delStatus))
+                    }
+                }
+                continue
+            }
+            if copyStatus != errSecItemNotFound {
+                let query: [String: Any] = [
+                    kSecClass as String: secClass,
+                    "alis": uuid
+                ]
+                let status = SecItemDelete(query as CFDictionary)
+                if status == errSecSuccess {
+                    removedCount += 1
+                } else if status != errSecItemNotFound {
+                    NSLog("[DataProfile] ⚠️ 按 alis 清理 Keychain 条目失败 class=%@ status=%d", "\(secClass)", Int(status))
+                }
+            }
+        }
 
         // 1) 清理沙盒目录内 LiveContainer / Gnoix 隔离 Keychain 持久化文件
         let candidatePaths = [
@@ -244,13 +323,13 @@ public final class ContainerDataProfileManager {
             kSecClassCertificate
         ]
         let lowerUUID = uuid.lowercased()
-        let lowerGuestBundle = app.bundleId.lowercased()
         let hostBundle = (Bundle.main.bundleIdentifier ?? "cn.oily.gnoix").lowercased()
 
         for secClass in secClasses {
             let query: [CFString: Any] = [
                 kSecClass: secClass,
                 kSecReturnAttributes: true,
+                kSecReturnPersistentRef: true,
                 kSecMatchLimit: kSecMatchLimitAll
             ]
             var result: CFTypeRef?
@@ -261,6 +340,7 @@ public final class ContainerDataProfileManager {
                 let service = (item[kSecAttrService as String] as? String ?? "").lowercased()
                 let account = (item[kSecAttrAccount as String] as? String ?? "").lowercased()
                 let label = (item[kSecAttrLabel as String] as? String ?? "").lowercased()
+                let alias = (item["alis"] as? String ?? "").lowercased()
                 let genericStr: String = {
                     if let d = item[kSecAttrGeneric as String] as? Data {
                         return (String(data: d, encoding: .utf8) ?? "").lowercased()
@@ -274,17 +354,34 @@ public final class ContainerDataProfileManager {
                     continue
                 }
 
-                let matchesUUID = service.contains(lowerUUID) || account.contains(lowerUUID) || label.contains(lowerUUID) || genericStr.contains(lowerUUID)
-                let matchesGuest = !lowerGuestBundle.isEmpty && lowerGuestBundle != hostBundle &&
-                    (service.contains(lowerGuestBundle) || account.contains(lowerGuestBundle))
+                // 严格按目标 dataUUID 匹配，禁止仅凭 bundleId 跨数据容器误删大号/分身凭证
+                let matchesUUID = alias == lowerUUID ||
+                    service.contains(lowerUUID) ||
+                    account.contains(lowerUUID) ||
+                    label.contains(lowerUUID) ||
+                    genericStr.contains(lowerUUID)
 
-                if matchesUUID || matchesGuest {
-                    var deleteQuery: [CFString: Any] = [kSecClass: secClass]
-                    if let s = item[kSecAttrService as String] { deleteQuery[kSecAttrService] = s }
-                    if let a = item[kSecAttrAccount as String] { deleteQuery[kSecAttrAccount] = a }
-                    if let ag = item[kSecAttrAccessGroup as String] { deleteQuery[kSecAttrAccessGroup] = ag }
-                    if SecItemDelete(deleteQuery as CFDictionary) == errSecSuccess {
-                        removedCount += 1
+                if matchesUUID {
+                    if let persistentRef = item[kSecValuePersistentRef as String] as? Data {
+                        if SecItemDelete([kSecValuePersistentRef: persistentRef] as CFDictionary) == errSecSuccess {
+                            removedCount += 1
+                        }
+                    } else if secClass == kSecClassGenericPassword,
+                              let s = item[kSecAttrService as String] as? String, !s.isEmpty,
+                              let a = item[kSecAttrAccount as String] as? String, !a.isEmpty {
+                        var deleteQuery: [CFString: Any] = [
+                            kSecClass: secClass,
+                            kSecAttrService: s,
+                            kSecAttrAccount: a
+                        ]
+                        if let ag = item[kSecAttrAccessGroup as String] {
+                            deleteQuery[kSecAttrAccessGroup] = ag
+                        }
+                        if SecItemDelete(deleteQuery as CFDictionary) == errSecSuccess {
+                            removedCount += 1
+                        }
+                    } else {
+                        NSLog("[DataProfile] ⚠️ 跳过缺少 persistentRef 的非 GenericPassword Keychain 条目 class=%@", "\(secClass)")
                     }
                 }
             }
@@ -490,13 +587,40 @@ public struct ContainerDataProfilesSheetView: View {
                                         .padding(.horizontal, 4)
                                 }
                             }
+
+                            VStack(alignment: .leading, spacing: 6) {
+                                Toggle(isOn: Binding(
+                                    get: { profile.isolateAppGroup },
+                                    set: { newValue in
+                                        ContainerDataProfileManager.shared.setIsolation(for: profile.id, isolateAppGroup: newValue)
+                                        reloadProfiles()
+                                        showToast(newValue ? "已开启 App Group 隔离，下次启动生效（需重新登录）" : "已关闭 App Group 隔离，下次启动生效")
+                                    }
+                                )) {
+                                    Text("隔离 App Group（登录态多开不串号）")
+                                        .font(.system(size: 12.5))
+                                }
+                                Toggle(isOn: Binding(
+                                    get: { profile.spoofIdentifierForVendor },
+                                    set: { newValue in
+                                        ContainerDataProfileManager.shared.setIsolation(for: profile.id, spoofIdentifierForVendor: newValue)
+                                        reloadProfiles()
+                                        showToast(newValue ? "已开启 IDFV 伪装，下次启动生效" : "已关闭 IDFV 伪装，下次启动生效")
+                                    }
+                                )) {
+                                    Text("伪装 identifierForVendor")
+                                        .font(.system(size: 12.5))
+                                }
+                            }
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
                         }
                         .padding(.vertical, 4)
                     }
                 } header: {
                     Text("数据容器列表（同一应用多开账号免重复占空间）")
                 } footer: {
-                    Text("不同数据容器共享同一份 App 本体，Documents、Preferences 与隔离 Keychain 完全独立；开启多任务时可直接同时双开多个账号。")
+                    Text("不同数据容器共享同一份 App 本体，Documents、Preferences 与隔离 Keychain 完全独立；开启多任务时可直接同时双开多个账号。新容器默认开启 App Group 隔离与 IDFV 伪装；存量容器若多开串号，在此手动开启后重新登录。")
                 }
             }
             .navigationTitle("多数据容器与备份")

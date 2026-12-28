@@ -163,7 +163,7 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.3.33</string>
+	<string>1.3.41</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
@@ -181,7 +181,7 @@
 		</dict>
 	</array>
 	<key>CFBundleVersion</key>
-	<string>129</string>
+	<string>216</string>
 	<key>LSApplicationQueriesSchemes</key>
 	<array>
 		<string>shortcuts</string>
@@ -306,6 +306,7 @@
 		<string>_carplay-ctrl._tcp</string>
 		<string>_tds-carkit._tcp</string>
 		<string>_easyconn._tcp</string>
+		<string>_yingmu-bridge._tcp</string>
 	</array>
 	<key>NSCalendarsFullAccessUsageDescription</key>
 	<string>容器应用正在申请日历访问权限以同步日程。</string>
@@ -334,7 +335,7 @@
 	<key>NSIdentityUsageDescription</key>
 	<string>容器应用正在申请身份验证权限。</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Gnoix 需要访问本地网络以与设备系统服务通信，实现直接将已签名的应用安装到桌面。</string>
+	<string>Gnoix 需要访问本地网络以与设备系统服务通信、直接将已签名的应用安装到桌面，并在同一 Wi-Fi 内发现影幕 JAR 桥接服务。</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
 	<string>Gnoix 需要使用定位权限维持虚拟定位会话，并为容器应用提供系统定位能力。</string>
 	<key>NSLocationAlwaysUsageDescription</key>
@@ -485,6 +486,46 @@
 				<key>public.filename-extension</key>
 				<array>
 					<string>mobileprovision</string>
+					<string>provisionprofile</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>Mach-O Dynamic Library</string>
+			<key>UTTypeIconFiles</key>
+			<array/>
+			<key>UTTypeIdentifier</key>
+			<string>com.apple.mach-o-dylib</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>dylib</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.archive</string>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>Debian Package Archive</string>
+			<key>UTTypeIconFiles</key>
+			<array/>
+			<key>UTTypeIdentifier</key>
+			<string>org.debian.deb-archive</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>deb</string>
 				</array>
 			</dict>
 		</dict>
