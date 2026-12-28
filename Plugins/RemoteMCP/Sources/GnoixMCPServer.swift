@@ -697,7 +697,9 @@ public enum GnoixMCPVersion {
             let bridgeTools: Set<String> = ["list_sandbox_apps", "get_app_info", "list_tweaks",
                 "toggle_tweak", "delete_tweak", "update_app_config", "inspect_macho",
                 "resign_app_tweaks", "launch_app", "terminate_app", "list_sessions",
-                "focus_session", "host_screenshot", "container_isolation", "signing_status"]
+                "focus_session", "host_screenshot", "container_isolation", "signing_status",
+                "list_containers", "create_container", "rename_container", "delete_container",
+                "clone_app", "set_container_isolation"]
             if bridgeTools.contains(toolName) {
                 guard let bridge = GnoixMCPRegistry.shared.hostBridge else {
                     throw NSError(domain: "GnoixMCP", code: 503, userInfo: [NSLocalizedDescriptionKey: "宿主桥接未注册"])
@@ -1526,6 +1528,36 @@ public enum GnoixMCPVersion {
                 "name": "signing_status",
                 "description": "签名/配对状态：证书、Team、到期、JIT（宿主桥接）。",
                 "inputSchema": ["type": "object", "properties": [:]]
+            ],
+            [
+                "name": "list_containers",
+                "description": "列出应用的数据容器：uuid/name/isActive/sizeBytes/isolateAppGroup/spoofIdentifierForVendor（宿主桥接）。",
+                "inputSchema": ["type": "object", "properties": ["app_id": ["type": "string"]], "required": ["app_id"]]
+            ],
+            [
+                "name": "create_container",
+                "description": "为应用新建数据容器（多开，默认隔离 App Group+伪装 IDFV），返回新容器 uuid（宿主桥接）。",
+                "inputSchema": ["type": "object", "properties": ["app_id": ["type": "string"], "name": ["type": "string"]], "required": ["app_id"]]
+            ],
+            [
+                "name": "rename_container",
+                "description": "重命名数据容器（宿主桥接）。",
+                "inputSchema": ["type": "object", "properties": ["app_id": ["type": "string"], "data_uuid": ["type": "string"], "name": ["type": "string"]], "required": ["app_id", "data_uuid", "name"]]
+            ],
+            [
+                "name": "delete_container",
+                "description": "删除数据容器；运行中拒绝，需先 terminate_app（宿主桥接）。",
+                "inputSchema": ["type": "object", "properties": ["app_id": ["type": "string"], "data_uuid": ["type": "string"]], "required": ["app_id", "data_uuid"]]
+            ],
+            [
+                "name": "clone_app",
+                "description": "克隆应用为独立 .app 副本（宿主桥接）。",
+                "inputSchema": ["type": "object", "properties": ["app_id": ["type": "string"]], "required": ["app_id"]]
+            ],
+            [
+                "name": "set_container_isolation",
+                "description": "设置容器隔离：isolate_app_group / spoof_idfv，下次启动生效（宿主桥接）。",
+                "inputSchema": ["type": "object", "properties": ["app_id": ["type": "string"], "data_uuid": ["type": "string"], "isolate_app_group": ["type": "boolean"], "spoof_idfv": ["type": "boolean"]], "required": ["app_id", "data_uuid"]]
             ],
             [
                 "name": "windows",
