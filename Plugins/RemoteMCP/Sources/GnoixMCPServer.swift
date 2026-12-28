@@ -700,7 +700,9 @@ public enum GnoixMCPVersion {
                 "focus_session", "host_screenshot", "container_isolation", "signing_status",
                 "list_containers", "create_container", "rename_container", "delete_container",
                 "clone_app", "set_container_isolation", "list_embedded_tweaks",
-                "toggle_embedded_tweak", "set_shared_tweak_all_apps", "clean_all_tweaks"]
+                "toggle_embedded_tweak", "set_shared_tweak_all_apps", "clean_all_tweaks",
+                "fs_list", "fs_read", "fs_write", "fs_delete", "fs_mkdir", "fs_stat", "fs_move",
+                "host_logs", "log_files"]
             if bridgeTools.contains(toolName) {
                 guard let bridge = GnoixMCPRegistry.shared.hostBridge else {
                     throw NSError(domain: "GnoixMCP", code: 503, userInfo: [NSLocalizedDescriptionKey: "宿主桥接未注册"])
@@ -1758,6 +1760,68 @@ public enum GnoixMCPVersion {
                 "name": "logs",
                 "description": "读取宿主系统日志尾部（含guest启动黑匣子、MCP 审计），用于排查。",
                 "inputSchema": ["type": "object", "properties": ["limit": ["type": "integer", "description": "末尾行数，默认 200"]]]
+            ],
+            [
+                "name": "fs_list",
+                "description": "列目录。基准：无 app_id=宿主 Documents；app_id=应用 bundle；app_id+data_uuid=数据容器。path 相对基准，禁止越界。",
+                "inputSchema": ["type": "object", "properties": [
+                    "path": ["type": "string"], "app_id": ["type": "string"],
+                    "data_uuid": ["type": "string"], "limit": ["type": "integer", "description": "默认 500"]]]
+            ],
+            [
+                "name": "fs_read",
+                "description": "读文件分片（offset/limit，单次上限 1MB）。文本返回 utf8，二进制返回 base64，含 truncated 标记。",
+                "inputSchema": ["type": "object", "properties": [
+                    "path": ["type": "string"], "app_id": ["type": "string"], "data_uuid": ["type": "string"],
+                    "offset": ["type": "integer"], "limit": ["type": "integer"]], "required": ["path"]]
+            ],
+            [
+                "name": "fs_write",
+                "description": "写文件（content 文本或 base64，append 追加，上限 8MB，自动建父目录）。",
+                "inputSchema": ["type": "object", "properties": [
+                    "path": ["type": "string"], "content": ["type": "string"], "base64": ["type": "string"],
+                    "append": ["type": "boolean"], "app_id": ["type": "string"], "data_uuid": ["type": "string"]],
+                    "required": ["path"]]
+            ],
+            [
+                "name": "fs_delete",
+                "description": "删除文件/目录（拒绝删除基准目录本身）。",
+                "inputSchema": ["type": "object", "properties": [
+                    "path": ["type": "string"], "app_id": ["type": "string"], "data_uuid": ["type": "string"]],
+                    "required": ["path"]]
+            ],
+            [
+                "name": "fs_mkdir",
+                "description": "建目录（递归）。",
+                "inputSchema": ["type": "object", "properties": [
+                    "path": ["type": "string"], "app_id": ["type": "string"], "data_uuid": ["type": "string"]],
+                    "required": ["path"]]
+            ],
+            [
+                "name": "fs_stat",
+                "description": "文件/目录元信息（isDir/sizeBytes/modified）。",
+                "inputSchema": ["type": "object", "properties": [
+                    "path": ["type": "string"], "app_id": ["type": "string"], "data_uuid": ["type": "string"]],
+                    "required": ["path"]]
+            ],
+            [
+                "name": "fs_move",
+                "description": "移动/改名（from/to 均相对同一基准，overwrite 可覆盖）。",
+                "inputSchema": ["type": "object", "properties": [
+                    "from": ["type": "string"], "to": ["type": "string"], "overwrite": ["type": "boolean"],
+                    "app_id": ["type": "string"], "data_uuid": ["type": "string"]],
+                    "required": ["from", "to"]]
+            ],
+            [
+                "name": "host_logs",
+                "description": "宿主系统日志尾部（SystemLogManager 内存环，落盘回落），filter 子串过滤，limit 默认 200。",
+                "inputSchema": ["type": "object", "properties": [
+                    "limit": ["type": "integer"], "filter": ["type": "string"]]]
+            ],
+            [
+                "name": "log_files",
+                "description": "列沙盒内日志文件（container_boot/crash/system，含大小与修改时间）；内容用 fs_read 或 read_boot_log/crash_report 读。",
+                "inputSchema": ["type": "object", "properties": [:]]
             ],
             [
                 "name": "tweak_sign",
