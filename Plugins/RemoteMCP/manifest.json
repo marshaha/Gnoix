@@ -1,0 +1,11 @@
+{
+  "id": "mcp",
+  "name": "Remote MCP",
+  "version": "1.9.3",
+  "apiVersion": 1,
+  "entryClass": "RemoteMCPPluginEntry",
+  "binaryPath": "RemoteMCP.framework/RemoteMCP",
+  "author": "marshaha",
+  "details": "AI 远程调试 MCP：客态控制（sidecar）+ 宿主容器工具（桥接），61+ 工具。",
+  "minIOSVersion": "16.0"
+}
