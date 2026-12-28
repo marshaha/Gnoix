@@ -111,6 +111,12 @@ public struct GnoixMCPControlView: View {
                                     }
                                 }
 
+                                ForEach(mcpServer.interfaceDump, id: \.self) { line in
+                                    Text(line)
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundColor(.secondary)
+                                }
+
                                 Text("需在请求头携带 Authorization: Bearer 令牌，否则返回 401")
                                     .font(.system(size: 11))
                                     .foregroundColor(.secondary)

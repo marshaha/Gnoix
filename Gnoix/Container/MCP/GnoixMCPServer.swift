@@ -1,9 +1,40 @@
 import Foundation
 import GnoixPluginKit
 import UIKit
-import Network
 import Combine
 import Security
+import Darwin
+
+/// POSIX fd 连接封装：NWListener 只绑主接口、utun(Tailscale)入站被拒，
+/// 改用 BSD socket bind INADDR_ANY 覆盖全部接口（LocalSend 同款做法）。
+final class MCPConn {
+    let fd: Int32
+    let clientIP: String
+    private let lock = NSLock()
+    private var closed = false
+    init(fd: Int32, clientIP: String) { self.fd = fd; self.clientIP = clientIP }
+    func send(_ data: Data, completion: @escaping () -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
+            data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                var sent = 0
+                while sent < data.count {
+                    let n = Darwin.send(fd, base.advanced(by: sent), data.count - sent, 0)
+                    if n <= 0 { break }
+                    sent += n
+                }
+            }
+            completion()
+        }
+    }
+    func cancel() {
+        lock.lock(); defer { lock.unlock() }
+        guard !closed else { return }
+        closed = true
+        shutdown(fd, SHUT_RDWR)
+        close(fd)
+    }
+}
 
 /// MCP 日志条目
 public struct GnoixMCPAuditLog: Identifiable, Equatable {
@@ -48,6 +79,8 @@ public enum GnoixMCPVersion {
     /// 全部可达地址（LAN + Tailscale 等 utun），UI 可选端点展示/复制用哪一个；
     /// 监听本身逐地址全绑，选择只影响展示与复制的配置。
     @Published public private(set) var bindIPs: [String] = []
+    /// 网卡原始枚举（诊断：utun 是否可见）
+    @Published public private(set) var interfaceDump: [String] = []
     private static let selectedIPKey = "Gnoix_MCP_Selected_IP"
 
     public func selectIP(_ ip: String) {
@@ -56,6 +89,7 @@ public enum GnoixMCPVersion {
     }
 
     public func refreshBindIPs() {
+        interfaceDump = NetworkInterface.ipv4Entries().map { "\($0.name) \($0.address) up=\($0.isUp) run=\($0.isRunning)" }
         bindIPs = Self.allBindableIPv4()
         let saved = UserDefaults.standard.string(forKey: Self.selectedIPKey)
         if let saved, bindIPs.contains(saved) {
@@ -69,9 +103,7 @@ public enum GnoixMCPVersion {
     @Published public private(set) var auditLogs: [GnoixMCPAuditLog] = []
     @Published public var errorMessage: String? = nil
     
-    private var listener: NWListener?
-    /// 按地址逐个绑定的监听（LAN + VPN/utun 如 Tailscale 100.x）：
-    /// 默认 NWListener 只绑主接口，utun 入站会被拒（connection refused）
+    private var listenFD: Int32 = -1
     private var extraListeners: [NWListener] = []
     private let serverQueue = DispatchQueue(label: "cn.oily.gnoix.mcp.queue", qos: .userInitiated)
     
@@ -80,7 +112,7 @@ public enum GnoixMCPVersion {
     private var authToken: String = ""
     
     /// SSE 长连接会话集合 —— 只允许在 serverQueue 上读写，避免 Dictionary 并发访问崩溃
-    private var sseConnections: [ObjectIdentifier: NWConnection] = [:]
+    private var sseConnections: [ObjectIdentifier: MCPConn] = [:]
     
     private init() {
         self.port = UInt16(UserDefaults.standard.integer(forKey: Self.mcpPortKey))
@@ -218,94 +250,64 @@ public enum GnoixMCPVersion {
     
     public func start() {
         guard !isRunning else { return }
-        
-        do {
-            let tcpParams = NWParameters.tcp
-            tcpParams.allowLocalEndpointReuse = true
-            tcpParams.prohibitedInterfaceTypes = []
-            tcpParams.includePeerToPeer = true
-            
-            guard let nwPort = NWEndpoint.Port(rawValue: self.port) else {
-                errorMessage = "无效端口号: \(self.port)"
-                return
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            errorMessage = "创建 socket 失败 errno=\(errno)"
+            return
+        }
+        var on: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr.s_addr = INADDR_ANY.bigEndian
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
-            
-            let nwListener = try NWListener(using: tcpParams, on: nwPort)
-            nwListener.stateUpdateHandler = { [weak self] state in
-                guard let self = self else { return }
-                DispatchQueue.main.async {
-                    switch state {
-                    case .ready:
-                        self.isRunning = true
-                        self.refreshBindIPs()
-                        self.recordLog(clientIP: "Local", method: "SYSTEM", toolName: nil, summary: "MCP 服务已在端口 \(self.port) 成功启动", isError: false)
-                        NSLog("[GnoixMCP] 🚀 MCP 服务已启动于端口 %d", self.port)
-                    case .failed(let err):
-                        self.isRunning = false
-                        self.errorMessage = "启动失败: \(err.localizedDescription)"
-                        self.recordLog(clientIP: "Local", method: "ERROR", toolName: nil, summary: "服务异常: \(err.localizedDescription)", isError: true)
-                        NSLog("[GnoixMCP] ❌ MCP 服务错误: %@", err.localizedDescription)
-                    case .cancelled:
-                        self.isRunning = false
-                        NSLog("[GnoixMCP] 🛑 MCP 服务已停止")
-                    default:
-                        break
-                    }
+        }
+        guard bound == 0, listen(fd, 32) == 0 else {
+            errorMessage = "监听 \(port) 失败 errno=\(errno)"
+            NSLog("[GnoixMCP] ❌ bind/listen 失败 errno=%d", errno)
+            close(fd)
+            return
+        }
+        listenFD = fd
+        isRunning = true
+        refreshBindIPs()
+        NSLog("[GnoixMCP] 🚀 MCP 服务已启动 0.0.0.0:%d 地址=%@", port, bindIPs.joined(separator: ","))
+        recordLog(clientIP: "Local", method: "SYSTEM", toolName: nil, summary: "MCP 服务已在端口 \(port) 成功启动 (0.0.0.0)", isError: false)
+        UserDefaults.standard.set(true, forKey: Self.mcpEnabledKey)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            while let self = self, self.listenFD == fd {
+                var peer = sockaddr_in()
+                var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let client = withUnsafeMutablePointer(to: &peer) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { accept(fd, $0, &len) }
+                }
+                guard client >= 0 else {
+                    if self.listenFD != fd { break }
+                    continue
+                }
+                var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                var inAddr = peer.sin_addr
+                inet_ntop(AF_INET, &inAddr, &ipBuf, socklen_t(INET_ADDRSTRLEN))
+                let conn = MCPConn(fd: client, clientIP: String(cString: ipBuf))
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    self?.readHTTPRequest(from: conn)
                 }
             }
-            
-            nwListener.newConnectionHandler = { [weak self] connection in
-                self?.handleNewConnection(connection)
-            }
-            
-            nwListener.start(queue: serverQueue)
-            self.listener = nwListener
-
-            // 逐地址监听：每个可用 IPv4（LAN + utun/Tailscale 100.64/10，不看 flags）
-            // 各绑一个 requiredLocalEndpoint 监听，覆盖默认监听不接 utun 入站的问题。
-            let bindIPs = Self.allBindableIPv4()
-            NSLog("[GnoixMCP] 逐地址监听候选: %@", bindIPs.joined(separator: ", "))
-            for ip in bindIPs {
-                let params = NWParameters.tcp
-                params.allowLocalEndpointReuse = true
-                params.prohibitedInterfaceTypes = []
-                params.includePeerToPeer = true
-                params.requiredLocalEndpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(ip), port: nwPort)
-                guard let extra = try? NWListener(using: params) else { continue }
-                extra.newConnectionHandler = { [weak self] connection in
-                    self?.handleNewConnection(connection)
-                }
-                extra.stateUpdateHandler = { state in
-                    switch state {
-                    case .ready:
-                        NSLog("[GnoixMCP] 🚀 监听就绪 %@:%d", ip, self.port)
-                    case .failed(let err):
-                        NSLog("[GnoixMCP] ⚠️ 监听 %@ 失败: %@", ip, err.localizedDescription)
-                    default:
-                        break
-                    }
-                }
-                extra.start(queue: serverQueue)
-                self.extraListeners.append(extra)
-            }
-            DispatchQueue.main.async {
-                UserDefaults.standard.set(true, forKey: Self.mcpEnabledKey)
-            }
-        } catch {
-            DispatchQueue.main.async {
-                self.errorMessage = "创建监听失败: \(error.localizedDescription)"
-            }
-            NSLog("[GnoixMCP] ❌ 创建 NWListener 失败: %@", error.localizedDescription)
         }
     }
-    
+
     public func stop() {
-        guard isRunning || listener != nil else { return }
-        listener?.cancel()
-        listener = nil
-        extraListeners.forEach { $0.cancel() }
-        extraListeners = []
-        
+        guard isRunning || listenFD >= 0 else { return }
+        if listenFD >= 0 {
+            shutdown(listenFD, SHUT_RDWR)
+            close(listenFD)
+            listenFD = -1
+        }
+
         // SSE 集合只在 serverQueue 上操作，这里必须切到同一队列，避免并发读写 Dictionary
         serverQueue.async { [weak self] in
             guard let self = self else { return }
@@ -352,50 +354,37 @@ public enum GnoixMCPVersion {
     
     // MARK: - 网络连接处理
     
-    private func handleNewConnection(_ connection: NWConnection) {
-        connection.start(queue: serverQueue)
-        readHTTPRequest(from: connection)
-    }
-    
     /// 累积读取直到补齐 HTTP 头与 Content-Length 声明的请求体，避免分片请求被截断
-    private func readHTTPRequest(from connection: NWConnection, accumulated: Data = Data()) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) { [weak self] data, _, isComplete, error in
-            guard let self = self else { return }
-            
-            var buffer = accumulated
-            if let data = data, !data.isEmpty {
-                buffer.append(data)
-            }
-            
-            if buffer.count > Self.maxRequestBytes {
-                self.sendHTTPResponse(connection, status: "413 Payload Too Large", contentType: "text/plain", body: "Request too large".data(using: .utf8) ?? Data())
+    private func readHTTPRequest(from connection: MCPConn) {
+        var buffer = Data()
+        var chunk = [UInt8](repeating: 0, count: 256 * 1024)
+        while true {
+            let n = recv(connection.fd, &chunk, chunk.count, 0)
+            if n <= 0 {
+                connection.cancel()
                 return
             }
-            
+            buffer.append(contentsOf: chunk[0..<n])
+            if buffer.count > Self.maxRequestBytes {
+                sendHTTPResponse(connection, status: "413 Payload Too Large", contentType: "text/plain", body: "Request too large".data(using: .utf8) ?? Data())
+                return
+            }
             if let terminator = Self.headerTerminatorRange(in: buffer) {
                 let headerData = buffer.subdata(in: 0..<terminator.lowerBound)
                 let bodyStart = terminator.upperBound
                 let contentLength = Self.contentLength(in: headerData)
-                let available = buffer.count - bodyStart
-                
-                if available >= contentLength {
+                if buffer.count - bodyStart >= contentLength {
                     let bodyData = buffer.subdata(in: bodyStart..<(bodyStart + contentLength))
                     let headerText = String(data: headerData, encoding: .utf8)
                         ?? String(decoding: headerData, as: UTF8.self)
-                    self.processRequest(headerText: headerText, bodyData: bodyData, connection: connection)
+                    processRequest(headerText: headerText, bodyData: bodyData, connection: connection)
                     return
                 }
             }
-            
-            if isComplete || error != nil {
-                connection.cancel()
-                return
-            }
-            
-            self.readHTTPRequest(from: connection, accumulated: buffer)
         }
     }
-    
+
+
     /// 直接在原始字节中定位 \r\n\r\n：旧实现用重新编码后的字符串长度推算 body 偏移，非 UTF-8 请求会错位
     private static func headerTerminatorRange(in data: Data) -> Range<Int>? {
         guard data.count >= 4 else { return nil }
@@ -452,13 +441,8 @@ public enum GnoixMCPVersion {
         return false
     }
     
-    private func processRequest(headerText: String, bodyData: Data, connection: NWConnection) {
-        let clientIP: String
-        if case .hostPort(let host, _) = connection.endpoint {
-            clientIP = "\(host)"
-        } else {
-            clientIP = "Unknown"
-        }
+    private func processRequest(headerText: String, bodyData: Data, connection: MCPConn) {
+        let clientIP = connection.clientIP
         
         let lines = headerText.components(separatedBy: "\r\n")
         guard let firstLine = lines.first else {
@@ -528,7 +512,7 @@ public enum GnoixMCPVersion {
     
     // MARK: - HTTP 状态与配置导出
     
-    private func handleStatusRequest(_ connection: NWConnection, clientIP: String) {
+    private func handleStatusRequest(_ connection: MCPConn, clientIP: String) {
         Task { @MainActor in
             let apps = GnoixContainerManager.shared.installedApps
             let sharedTweaks = GnoixContainerManager.shared.getSharedTweaks()
@@ -548,7 +532,7 @@ public enum GnoixMCPVersion {
         }
     }
     
-    private func handleConfigExport(_ connection: NWConnection, clientIP: String) {
+    private func handleConfigExport(_ connection: MCPConn, clientIP: String) {
         Task { @MainActor in
             let config = self.generateClaudeAndCursorConfig()
             let jsonData = (try? JSONSerialization.data(withJSONObject: config, options: [.prettyPrinted])) ?? Data()
@@ -587,7 +571,7 @@ public enum GnoixMCPVersion {
     
     // MARK: - SSE 长连接流
     
-    private func handleSSERequest(_ connection: NWConnection, clientIP: String) {
+    private func handleSSERequest(_ connection: MCPConn, clientIP: String) {
         let connId = ObjectIdentifier(connection)
         // 本方法始终运行在 serverQueue 上，可直接写入集合
         sseConnections[connId] = connection
@@ -601,18 +585,20 @@ public enum GnoixMCPVersion {
             "\r\n"
         ].joined(separator: "\r\n")
         
-        connection.send(content: headers.data(using: .utf8), completion: .contentProcessed { _ in })
+        connection.send(headers.data(using: .utf8) ?? Data()) {}
         
         // 发送 endpoint 引导事件告知客户端向 /message 发送 JSON-RPC POST
         let endpointMsg = "event: endpoint\r\ndata: /message\r\n\r\n"
-        connection.send(content: endpointMsg.data(using: .utf8), completion: .contentProcessed { _ in })
+        connection.send(endpointMsg.data(using: .utf8) ?? Data()) {}
         
         // 监听对端断开，及时把死连接从集合中移除，避免长期运行后连接表只增不减
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { [weak self] _, _, isComplete, error in
-            guard let self = self, isComplete || error != nil else { return }
-            self.serverQueue.async {
-                self.sseConnections.removeValue(forKey: connId)
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            var byte: UInt8 = 0
+            _ = recv(connection.fd, &byte, 1, 0)
+            self?.serverQueue.async {
+                self?.sseConnections.removeValue(forKey: connId)
             }
+            connection.cancel()
         }
         
         recordLog(clientIP: clientIP, method: "SSE", toolName: nil, summary: "客户端建立 SSE 长连接", isError: false)
@@ -620,7 +606,7 @@ public enum GnoixMCPVersion {
     
     // MARK: - JSON-RPC 2.0 处理引擎
     
-    private func handleJSONRPCRequest(bodyData: Data, connection: NWConnection, clientIP: String) {
+    private func handleJSONRPCRequest(bodyData: Data, connection: MCPConn, clientIP: String) {
         guard let json = (try? JSONSerialization.jsonObject(with: bodyData)) as? [String: Any] else {
             sendJSONRPCError(connection, id: nil, code: -32700, message: "Parse error: Invalid JSON")
             return
@@ -707,7 +693,7 @@ public enum GnoixMCPVersion {
     }
     
     @MainActor
-    private func executeToolCall(connection: NWConnection, id: Any?, toolName: String, arguments: [String: Any], clientIP: String) async {
+    private func executeToolCall(connection: MCPConn, id: Any?, toolName: String, arguments: [String: Any], clientIP: String) async {
         let cm = GnoixContainerManager.shared
         
         do {
@@ -2003,7 +1989,7 @@ public enum GnoixMCPVersion {
 
     // MARK: - 网络底层辅助
     
-    private func sendJSONRPCResult(_ connection: NWConnection, id: Any?, result: [String: Any]) {
+    private func sendJSONRPCResult(_ connection: MCPConn, id: Any?, result: [String: Any]) {
         var resp: [String: Any] = [
             "jsonrpc": "2.0",
             "result": result
@@ -2017,7 +2003,7 @@ public enum GnoixMCPVersion {
         sendHTTPResponse(connection, status: "200 OK", contentType: "application/json", body: bodyData)
     }
     
-    private func sendJSONRPCError(_ connection: NWConnection, id: Any?, code: Int, message: String) {
+    private func sendJSONRPCError(_ connection: MCPConn, id: Any?, code: Int, message: String) {
         var resp: [String: Any] = [
             "jsonrpc": "2.0",
             "error": [
@@ -2034,7 +2020,7 @@ public enum GnoixMCPVersion {
         sendHTTPResponse(connection, status: "200 OK", contentType: "application/json", body: bodyData)
     }
     
-    private func sendCORSResponse(_ connection: NWConnection) {
+    private func sendCORSResponse(_ connection: MCPConn) {
         let headers = [
             "HTTP/1.1 204 No Content",
             "Access-Control-Allow-Origin: *",
@@ -2048,7 +2034,7 @@ public enum GnoixMCPVersion {
         })
     }
     
-    private func sendUnauthorizedResponse(_ connection: NWConnection) {
+    private func sendUnauthorizedResponse(_ connection: MCPConn) {
         let body = #"{"error":"unauthorized","message":"缺少或无效的访问令牌，请在 Gnoix 的 MCP 页面复制最新配置"}"#
         let headers = [
             "HTTP/1.1 401 Unauthorized",
@@ -2060,12 +2046,12 @@ public enum GnoixMCPVersion {
         ].joined(separator: "\r\n")
         var responseData = headers.data(using: .utf8) ?? Data()
         responseData.append(contentsOf: body.utf8)
-        connection.send(content: responseData, completion: .contentProcessed { _ in
+        connection.send(responseData) {
             connection.cancel()
-        })
+            }
     }
     
-    private func sendHTTPResponse(_ connection: NWConnection, status: String, contentType: String, body: Data) {
+    private func sendHTTPResponse(_ connection: MCPConn, status: String, contentType: String, body: Data) {
         let headerLines = [
             "HTTP/1.1 \(status)",
             "Content-Type: \(contentType)",
@@ -2079,9 +2065,9 @@ public enum GnoixMCPVersion {
         var responseData = headerLines.joined(separator: "\r\n").data(using: .utf8) ?? Data()
         responseData.append(body)
         
-        connection.send(content: responseData, completion: .contentProcessed { _ in
+        connection.send(responseData) {
             connection.cancel()
-        })
+            }
     }
     
     // MARK: - 获取本机局域网 Wi-Fi IP
