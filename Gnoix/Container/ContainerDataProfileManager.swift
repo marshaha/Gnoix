@@ -163,6 +163,13 @@ public final class ContainerDataProfileManager {
         ])
         info["GnoixDataContainers"] = rawList
         writeLCInfo(info, for: app)
+        // 多开即隔离：已有容器也打开 App Group 隔离 + IDFV 伪装，
+        // 否则旧容器继续写共享 App Group，新容器登录仍会覆盖旧账号。
+        for entry in rawList {
+            if let uuid = entry["uuid"] as? String {
+                setIsolation(for: uuid, isolateAppGroup: true, spoofIdentifierForVendor: true)
+            }
+        }
         NSLog("[DataProfile] ✅ 已为《%@》创建新数据容器: %@ (%@)", app.name, finalName, newUUID)
 
         return ContainerDataProfile(id: newUUID, name: finalName, createdAt: now, isActive: false, sizeBytes: 0)
