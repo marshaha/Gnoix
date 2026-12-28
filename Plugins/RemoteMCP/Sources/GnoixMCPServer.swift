@@ -702,7 +702,13 @@ public enum GnoixMCPVersion {
                 "clone_app", "set_container_isolation", "list_embedded_tweaks",
                 "toggle_embedded_tweak", "set_shared_tweak_all_apps", "clean_all_tweaks",
                 "fs_list", "fs_read", "fs_write", "fs_delete", "fs_mkdir", "fs_stat", "fs_move",
-                "host_logs", "log_files"]
+                "host_logs", "log_files",
+                "prefs_list", "prefs_get", "prefs_set", "prefs_delete",
+                "plist_read", "plist_write", "sqlite_query",
+                "container_export", "container_import", "open_url",
+                "clipboard_get", "clipboard_set",
+                "notifications_list", "notification_post",
+                "process_info", "keychain_list"]
             if bridgeTools.contains(toolName) {
                 guard let bridge = GnoixMCPRegistry.shared.hostBridge else {
                     throw NSError(domain: "GnoixMCP", code: 503, userInfo: [NSLocalizedDescriptionKey: "宿主桥接未注册"])
@@ -913,6 +919,38 @@ public enum GnoixMCPVersion {
                     throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 index"])
                 }
                 output = jsonText(try await GnoixGuestClient.shared.inspect(index: index))
+
+            case "net_capture_start":
+                output = jsonText(try await GnoixGuestClient.shared.netCaptureStart())
+
+            case "net_capture_stop":
+                output = jsonText(try await GnoixGuestClient.shared.netCaptureStop())
+
+            case "net_capture_list":
+                output = jsonText(try await GnoixGuestClient.shared.netCaptureList(
+                    limit: arguments["limit"] as? Int ?? 100))
+
+            case "webview_eval":
+                guard let js = arguments["js"] as? String, !js.isEmpty else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 js"])
+                }
+                output = jsonText(try await GnoixGuestClient.shared.webviewEval(
+                    js: js, index: arguments["index"] as? Int))
+
+            case "guest_open_url":
+                guard let url = arguments["url"] as? String, !url.isEmpty else {
+                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 url"])
+                }
+                output = jsonText(try await GnoixGuestClient.shared.guestOpenURL(url))
+
+            case "loaded_dylibs":
+                output = jsonText(try await GnoixGuestClient.shared.loadedDylibs())
+
+            case "guest_process_info":
+                output = jsonText(try await GnoixGuestClient.shared.guestProcessInfo())
+
+            case "screenshot_diff":
+                output = jsonText(try screenshotDiff(arguments))
 
             // MARK: - 宿主侧能力（窗口 / 安装 / 截图 / 宿主 UI / 运维）
             case "windows":
@@ -1533,11 +1571,6 @@ public enum GnoixMCPVersion {
                 "inputSchema": ["type": "object", "properties": ["data_uuid": ["type": "string"], "max_width": ["type": "integer"]]]
             ],
             [
-                "name": "container_isolation",
-                "description": "多开隔离诊断：每应用/容器的 keychainGroupId、isolateAppGroup、spoofIDFV（宿主桥接）。",
-                "inputSchema": ["type": "object", "properties": [:]]
-            ],
-            [
                 "name": "signing_status",
                 "description": "签名/配对状态：证书、Team、到期、JIT（宿主桥接）。",
                 "inputSchema": ["type": "object", "properties": [:]]
@@ -1827,6 +1860,126 @@ public enum GnoixMCPVersion {
                 "name": "tweak_sign",
                 "description": "对某应用的全部插件重新签名并校准权限，返回插件目录、数量与启用数。",
                 "inputSchema": ["type": "object", "properties": ["app_id": ["type": "string"]], "required": ["app_id"]]
+            ],
+            [
+                "name": "prefs_list",
+                "description": "列出应用偏好设置（UserDefaults/plist 键值）；app_id/data_uuid 指定容器，留空为宿主（宿主桥接）。",
+                "inputSchema": ["type": "object", "properties": ["app_id": ["type": "string"], "data_uuid": ["type": "string"]]]
+            ],
+            [
+                "name": "prefs_get",
+                "description": "读单个偏好设置键（宿主桥接）。",
+                "inputSchema": ["type": "object", "properties": ["key": ["type": "string"], "app_id": ["type": "string"], "data_uuid": ["type": "string"]], "required": ["key"]]
+            ],
+            [
+                "name": "prefs_set",
+                "description": "写单个偏好设置键，value 为任意 JSON 值（宿主桥接）。",
+                "inputSchema": ["type": "object", "properties": ["key": ["type": "string"], "value": ["description": "任意 JSON 值"], "app_id": ["type": "string"], "data_uuid": ["type": "string"]], "required": ["key", "value"]]
+            ],
+            [
+                "name": "prefs_delete",
+                "description": "删除单个偏好设置键（宿主桥接）。",
+                "inputSchema": ["type": "object", "properties": ["key": ["type": "string"], "app_id": ["type": "string"], "data_uuid": ["type": "string"]], "required": ["key"]]
+            ],
+            [
+                "name": "plist_read",
+                "description": "读 plist 文件并返回 JSON 化内容；path 相对基准同 fs_*（宿主桥接）。",
+                "inputSchema": ["type": "object", "properties": ["path": ["type": "string"], "app_id": ["type": "string"], "data_uuid": ["type": "string"]], "required": ["path"]]
+            ],
+            [
+                "name": "plist_write",
+                "description": "把 JSON 值写回 plist 文件；path 相对基准同 fs_*（宿主桥接）。",
+                "inputSchema": ["type": "object", "properties": ["path": ["type": "string"], "value": ["description": "任意 JSON 值（对象/数组为根）"], "app_id": ["type": "string"], "data_uuid": ["type": "string"]], "required": ["path", "value"]]
+            ],
+            [
+                "name": "sqlite_query",
+                "description": "对容器内 SQLite 数据库执行查询（query 或 sql 二选一），返回行集；path 相对基准同 fs_*（宿主桥接）。",
+                "inputSchema": ["type": "object", "properties": ["path": ["type": "string"], "query": ["type": "string"], "sql": ["type": "string", "description": "query 的别名"], "limit": ["type": "integer"], "app_id": ["type": "string"], "data_uuid": ["type": "string"]], "required": ["path"]]
+            ],
+            [
+                "name": "container_export",
+                "description": "导出应用数据容器为归档，返回归档路径（宿主桥接）。",
+                "inputSchema": ["type": "object", "properties": ["app_id": ["type": "string"], "data_uuid": ["type": "string"]], "required": ["app_id"]]
+            ],
+            [
+                "name": "container_import",
+                "description": "把 container_export 的归档导入为应用数据容器（宿主桥接）。",
+                "inputSchema": ["type": "object", "properties": ["app_id": ["type": "string"], "path": ["type": "string", "description": "归档路径"], "data_uuid": ["type": "string"]], "required": ["app_id", "path"]]
+            ],
+            [
+                "name": "open_url",
+                "description": "宿主打开 URL（深链/系统设置等，宿主桥接）；客态内打开用 guest_open_url。",
+                "inputSchema": ["type": "object", "properties": ["url": ["type": "string"]], "required": ["url"]]
+            ],
+            [
+                "name": "clipboard_get",
+                "description": "读系统剪贴板文本（宿主桥接）。",
+                "inputSchema": ["type": "object", "properties": [:]]
+            ],
+            [
+                "name": "clipboard_set",
+                "description": "写系统剪贴板文本（宿主桥接）。",
+                "inputSchema": ["type": "object", "properties": ["text": ["type": "string"]], "required": ["text"]]
+            ],
+            [
+                "name": "notifications_list",
+                "description": "列出待投递/已投递的本地通知（宿主桥接）。",
+                "inputSchema": ["type": "object", "properties": [:]]
+            ],
+            [
+                "name": "notification_post",
+                "description": "投递一条本地通知（宿主桥接）。",
+                "inputSchema": ["type": "object", "properties": ["title": ["type": "string"], "body": ["type": "string"], "identifier": ["type": "string"]]]
+            ],
+            [
+                "name": "process_info",
+                "description": "宿主/会话进程信息（pid/内存/线程等，宿主桥接）；客态进程用 guest_process_info。",
+                "inputSchema": ["type": "object", "properties": ["pid": ["type": "integer"], "app_id": ["type": "string"], "data_uuid": ["type": "string"]]]
+            ],
+            [
+                "name": "keychain_list",
+                "description": "列出钥匙串条目元数据（不含明文值，可按 service 过滤，宿主桥接）。",
+                "inputSchema": ["type": "object", "properties": ["service": ["type": "string"], "app_id": ["type": "string"], "data_uuid": ["type": "string"]]]
+            ],
+            [
+                "name": "net_capture_start",
+                "description": "开始抓客态网络请求（NSURLSession completion-handler 型；delegate 型 session 抓不到）。",
+                "inputSchema": ["type": "object", "properties": [:]]
+            ],
+            [
+                "name": "net_capture_stop",
+                "description": "停止抓客态网络请求，返回已抓条数。",
+                "inputSchema": ["type": "object", "properties": [:]]
+            ],
+            [
+                "name": "net_capture_list",
+                "description": "列出已抓的客态网络请求：method/url/status/durationMs/bytes/error（环形上限 500）。",
+                "inputSchema": ["type": "object", "properties": ["limit": ["type": "integer", "description": "最多返回条数，默认 100"]]]
+            ],
+            [
+                "name": "webview_eval",
+                "description": "在客态 WKWebView 里执行 JavaScript 并返回字符串化结果；index 选第几个 WebView（默认 0）。",
+                "inputSchema": ["type": "object", "properties": ["js": ["type": "string"], "index": ["type": "integer"]], "required": ["js"]]
+            ],
+            [
+                "name": "guest_open_url",
+                "description": "让客态用 UIApplication openURL 打开 URL（深链跳转），返回 opened。",
+                "inputSchema": ["type": "object", "properties": ["url": ["type": "string"]], "required": ["url"]]
+            ],
+            [
+                "name": "loaded_dylibs",
+                "description": "列出客态已加载的镜像（dylib/framework 路径，上限 1000）。",
+                "inputSchema": ["type": "object", "properties": [:]]
+            ],
+            [
+                "name": "guest_process_info",
+                "description": "客态进程信息：pid/bundleId/physFootprint/threadCount/uptime/containerUUID。",
+                "inputSchema": ["type": "object", "properties": [:]]
+            ],
+            [
+                "name": "screenshot_diff",
+                "description": "比较两张截图（绝对路径或相对 Documents）：返回 diffRatio/meanDelta/sizeA/sizeB/identical。threshold 为单像素通道差阈值 0-255，默认 16。",
+                "inputSchema": ["type": "object", "properties": ["path_a": ["type": "string"], "path_b": ["type": "string"], "threshold": ["type": "integer"]], "required": ["path_a", "path_b"]]
             ]
         ]
     }
@@ -1850,6 +2003,94 @@ public enum GnoixMCPVersion {
             if let value = arguments[key] { spec[key] = value }
         }
         return spec
+    }
+
+    /// screenshot_diff：两张图按最小公共尺寸（宽上限 512px）逐像素比较。
+    /// threshold 为单像素通道差阈值（0-255，默认 16），超过才算该像素不同。
+    private func screenshotDiff(_ arguments: [String: Any]) throws -> [String: Any] {
+        guard let pathA = arguments["path_a"] as? String, !pathA.isEmpty,
+              let pathB = arguments["path_b"] as? String, !pathB.isEmpty else {
+            throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "缺少 path_a / path_b"])
+        }
+        let threshold = arguments["threshold"] as? Int ?? 16
+
+        func load(_ path: String) throws -> UIImage {
+            // 绝对路径直接用；相对路径先按共享 Documents（guest_screenshot 落盘处），再按宿主 Documents
+            var candidates = [path]
+            if !path.hasPrefix("/") {
+                candidates = [
+                    GnoixGuestClient.sharedDocumentsURL.appendingPathComponent(path).path,
+                    FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)
+                        .first?.appendingPathComponent(path).path ?? path
+                ]
+            }
+            for candidate in candidates {
+                if let image = UIImage(contentsOfFile: candidate), image.cgImage != nil {
+                    return image
+                }
+            }
+            throw NSError(domain: "GnoixMCP", code: 404,
+                          userInfo: [NSLocalizedDescriptionKey: "无法读取图片: \(path)"])
+        }
+
+        func pixels(_ image: UIImage, width: Int, height: Int) -> [UInt8]? {
+            guard let cg = image.cgImage else { return nil }
+            var buf = [UInt8](repeating: 0, count: width * height * 4)
+            let ok: Bool = buf.withUnsafeMutableBytes { raw in
+                guard let ctx = CGContext(data: raw.baseAddress, width: width, height: height,
+                                          bitsPerComponent: 8, bytesPerRow: width * 4,
+                                          space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+                else { return false }
+                ctx.interpolationQuality = .medium
+                ctx.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
+                return true
+            }
+            return ok ? buf : nil
+        }
+
+        let imageA = try load(pathA)
+        let imageB = try load(pathB)
+        let sizeA = (width: imageA.cgImage!.width, height: imageA.cgImage!.height)
+        let sizeB = (width: imageB.cgImage!.width, height: imageB.cgImage!.height)
+        let commonW = min(sizeA.width, sizeB.width)
+        let commonH = min(sizeA.height, sizeB.height)
+        guard commonW > 0, commonH > 0 else {
+            throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "图片尺寸为零"])
+        }
+        let scale = min(1.0, 512.0 / Double(commonW))
+        let width = max(1, Int((Double(commonW) * scale).rounded()))
+        let height = max(1, Int((Double(commonH) * scale).rounded()))
+        guard let bufA = pixels(imageA, width: width, height: height),
+              let bufB = pixels(imageB, width: width, height: height) else {
+            throw NSError(domain: "GnoixMCP", code: 500, userInfo: [NSLocalizedDescriptionKey: "像素缓冲创建失败"])
+        }
+
+        var differing = 0
+        var deltaSum = 0.0
+        let total = width * height
+        for i in 0..<total {
+            let o = i * 4
+            var maxDelta = 0
+            for c in 0..<3 {
+                let d = abs(Int(bufA[o + c]) - Int(bufB[o + c]))
+                deltaSum += Double(d)
+                if d > maxDelta { maxDelta = d }
+            }
+            if maxDelta > threshold { differing += 1 }
+        }
+        let diffRatio = Double(differing) / Double(total)
+        return [
+            "ok": true,
+            "identical": sizeA == sizeB && differing == 0,
+            "diffRatio": diffRatio,
+            "meanDelta": deltaSum / Double(total * 3),
+            "threshold": threshold,
+            "sizeA": ["width": sizeA.width, "height": sizeA.height],
+            "sizeB": ["width": sizeB.width, "height": sizeB.height],
+            "comparedWidth": width,
+            "comparedHeight": height
+        ]
     }
 
     // MARK: - 网络底层辅助

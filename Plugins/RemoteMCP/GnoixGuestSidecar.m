@@ -11,6 +11,11 @@
 //    POST /guest/ui/taps              {steps:[{label|identifier|index|x,y,delayMs}], detectChange}
 //    POST /guest/ui/text              {text}
 //    GET  /guest/screenshot?maxWidth=&quality=
+//    GET  /guest/net/capture/start|stop|list?limit=   NSURLSession completion-handler capture
+//    POST /guest/webview/eval         {js, index?}    evaluateJavaScript in a WKWebView
+//    POST /guest/open_url             {url}            UIApplication openURL
+//    GET  /guest/dylibs                                loaded image list
+//    GET  /guest/process                               pid / footprint / threads / uptime
 //
 //  Binds 127.0.0.1 only and requires the bearer token written by the host into
 //  <app-group>/LiveContainer/RemoteControl/guest-sidecar-token, shared by both sides.
@@ -33,6 +38,10 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <Vision/Vision.h>
+#import <WebKit/WebKit.h>
+#include <mach/mach.h>
+#include <mach-o/dyld.h>
+#include <sys/sysctl.h>
 
 // One fixed port cannot work: every guest app is its own LiveProcess child, so only the first one
 // would win the bind and every later app would silently talk to it. Derive a per-process port from
@@ -861,6 +870,204 @@ static double LCDiffRatio(NSData *a, NSData *b) {
     return total ? (double)changed / (double)total : 0.0;
 }
 
+// -- network capture -------------------------------------------------------
+// Swizzles the two completion-handler dataTask factories (same method_setImplementation +
+// saved-IMP pattern as the sendEvent recording hook below), installed once on first start.
+// Only requests created with a completion handler are seen: delegate-based sessions
+// (URLSessionDelegate data callbacks) and tasks created without a handler are NOT captured.
+// Entries are recorded only while capturing, ring-capped at 500.
+
+static NSMutableArray<NSDictionary *> *gLCNetEntries;
+static BOOL gLCNetCapturing;
+static NSLock *gLCNetLock;
+static IMP gLCOrigDataTaskRequest;
+static IMP gLCOrigDataTaskURL;
+
+typedef void (^LCNetCompletion)(NSData *, NSURLResponse *, NSError *);
+
+static void LCNetRecord(NSString *method, NSURL *url, CFAbsoluteTime t0,
+                        NSData *data, NSURLResponse *resp, NSError *err) {
+    if (!gLCNetCapturing) return;
+    NSInteger status = [resp isKindOfClass:NSHTTPURLResponse.class]
+        ? ((NSHTTPURLResponse *)resp).statusCode : 0;
+    NSDictionary *entry = @{
+        @"ts": @([[NSDate date] timeIntervalSince1970]),
+        @"method": method ?: @"GET",
+        @"url": url.absoluteString ?: @"",
+        @"status": @(status),
+        @"durationMs": @((CFAbsoluteTimeGetCurrent() - t0) * 1000.0),
+        @"bytes": @(data.length),
+        @"error": err.localizedDescription ?: @""
+    };
+    [gLCNetLock lock];
+    if (!gLCNetEntries) gLCNetEntries = [NSMutableArray array];
+    [gLCNetEntries addObject:entry];
+    while (gLCNetEntries.count > 500) [gLCNetEntries removeObjectAtIndex:0];
+    [gLCNetLock unlock];
+}
+
+// dataTaskWithURL:completionHandler: funnels into dataTaskWithRequest:completionHandler:
+// internally, so without a guard one request would be wrapped (and recorded) twice.
+// Task creation is synchronous, so a thread-local flag covers the nested call.
+static BOOL LCNetEnterWrap(void) {
+    NSMutableDictionary *tls = NSThread.currentThread.threadDictionary;
+    if (tls[@"LCNetWrapping"]) return NO;
+    tls[@"LCNetWrapping"] = @YES;
+    return YES;
+}
+static void LCNetLeaveWrap(void) {
+    [NSThread.currentThread.threadDictionary removeObjectForKey:@"LCNetWrapping"];
+}
+
+static NSURLSessionDataTask *LCNetDataTaskWithRequest(id self, SEL _cmd, NSURLRequest *req,
+                                                      LCNetCompletion completion) {
+    // A nil handler means the delegate drives the task; wrapping it would suppress the
+    // delegate's data callbacks, so pass those through untouched (not captured).
+    if (!completion || !LCNetEnterWrap()) {
+        return ((NSURLSessionDataTask *(*)(id, SEL, NSURLRequest *, LCNetCompletion))
+                gLCOrigDataTaskRequest)(self, _cmd, req, completion);
+    }
+    CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+    NSString *method = req.HTTPMethod ?: @"GET";
+    NSURL *url = req.URL;
+    LCNetCompletion wrapped = ^(NSData *data, NSURLResponse *resp, NSError *err) {
+        LCNetRecord(method, url, t0, data, resp, err);
+        completion(data, resp, err);
+    };
+    NSURLSessionDataTask *task =
+        ((NSURLSessionDataTask *(*)(id, SEL, NSURLRequest *, LCNetCompletion))
+         gLCOrigDataTaskRequest)(self, _cmd, req, wrapped);
+    LCNetLeaveWrap();
+    return task;
+}
+
+static NSURLSessionDataTask *LCNetDataTaskWithURL(id self, SEL _cmd, NSURL *url,
+                                                  LCNetCompletion completion) {
+    if (!completion || !LCNetEnterWrap()) {
+        return ((NSURLSessionDataTask *(*)(id, SEL, NSURL *, LCNetCompletion))
+                gLCOrigDataTaskURL)(self, _cmd, url, completion);
+    }
+    CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+    LCNetCompletion wrapped = ^(NSData *data, NSURLResponse *resp, NSError *err) {
+        LCNetRecord(@"GET", url, t0, data, resp, err);
+        completion(data, resp, err);
+    };
+    NSURLSessionDataTask *task =
+        ((NSURLSessionDataTask *(*)(id, SEL, NSURL *, LCNetCompletion))
+         gLCOrigDataTaskURL)(self, _cmd, url, wrapped);
+    LCNetLeaveWrap();
+    return task;
+}
+
+static void LCNetCaptureInstall(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        gLCNetLock = [[NSLock alloc] init];
+        gLCNetEntries = [NSMutableArray array];
+        Method m1 = class_getInstanceMethod([NSURLSession class],
+                                            @selector(dataTaskWithRequest:completionHandler:));
+        if (m1) gLCOrigDataTaskRequest = method_setImplementation(m1, (IMP)LCNetDataTaskWithRequest);
+        Method m2 = class_getInstanceMethod([NSURLSession class],
+                                            @selector(dataTaskWithURL:completionHandler:));
+        if (m2) gLCOrigDataTaskURL = method_setImplementation(m2, (IMP)LCNetDataTaskWithURL);
+    });
+}
+
+// -- webview eval ----------------------------------------------------------
+// WKWebView is extension-unavailable, and this file also compiles into the LiveProcess
+// appex, so resolve the class and evaluateJavaScript: dynamically (WebKit is imported
+// above; in the guest process the class is the real one).
+
+static void LCCollectWebViews(UIView *v, NSMutableArray<UIView *> *out) {
+    if (!v || out.count >= 32) return;
+    static Class kWebViewClass = Nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ kWebViewClass = NSClassFromString(@"WKWebView"); });
+    if (kWebViewClass && [v isKindOfClass:kWebViewClass]) [out addObject:v];
+    for (UIView *sub in v.subviews) LCCollectWebViews(sub, out);
+}
+
+static NSArray<UIView *> *LCAllWebViews(void) {
+    NSMutableArray<UIView *> *out = [NSMutableArray array];
+    UIWindow *key = LCKeyWindow();
+    if (key) LCCollectWebViews(key, out);
+    if (out.count == 0) {
+        for (UIScene *scene in LCApp().connectedScenes) {
+            if (![scene isKindOfClass:UIWindowScene.class]) continue;
+            for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+                if (w != key) LCCollectWebViews(w, out);
+            }
+        }
+    }
+    return out;
+}
+
+// JSON-safe rendering of a JS result: strings as-is, JSON values serialised, rest described.
+static NSString *LCJSONStringify(id value) {
+    if (!value || value == NSNull.null) return @"null";
+    if ([value isKindOfClass:NSString.class]) return value;
+    if ([NSJSONSerialization isValidJSONObject:value] ||
+        [value isKindOfClass:NSNumber.class]) {
+        id wrapped = [value isKindOfClass:NSNumber.class] ? @[value] : value;
+        NSData *d = [NSJSONSerialization dataWithJSONObject:wrapped options:0 error:nil];
+        if (d) {
+            NSString *s = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+            if ([value isKindOfClass:NSNumber.class] && s.length > 2) {
+                return [s substringWithRange:NSMakeRange(1, s.length - 2)];
+            }
+            return s ?: @"";
+        }
+    }
+    return [value description] ?: @"";
+}
+
+// -- process info ----------------------------------------------------------
+
+static NSDictionary *LCProcessInfo(void) {
+    uint64_t footprint = 0;
+    task_vm_info_data_t vmInfo;
+    mach_msg_type_number_t vmCount = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vmInfo, &vmCount) == KERN_SUCCESS) {
+        footprint = vmInfo.phys_footprint;
+    }
+    NSUInteger threadCount = 0;
+    thread_act_array_t threads = NULL;
+    mach_msg_type_number_t tCount = 0;
+    if (task_threads(mach_task_self(), &threads, &tCount) == KERN_SUCCESS) {
+        threadCount = tCount;
+        for (mach_msg_type_number_t i = 0; i < tCount; i++) {
+            mach_port_deallocate(mach_task_self(), threads[i]);
+        }
+        vm_deallocate(mach_task_self(), (vm_address_t)threads,
+                      tCount * sizeof(thread_act_t));
+    }
+    double uptime = 0;
+    struct kinfo_proc kp;
+    size_t kpSize = sizeof(kp);
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()};
+    if (sysctl(mib, 4, &kp, &kpSize, NULL, 0) == 0 && kp.kp_proc.p_starttime.tv_sec > 0) {
+        double start = kp.kp_proc.p_starttime.tv_sec + kp.kp_proc.p_starttime.tv_usec / 1e6;
+        uptime = [[NSDate date] timeIntervalSince1970] - start;
+        if (uptime < 0) uptime = 0;
+    }
+    // Container UUID: env if the host published one, else the home dir's last component
+    // (same derivation the /guest/info diagnostics use).
+    NSString *containerUUID = nil;
+    for (NSString *key in @[@"LC_CONTAINER_UUID", @"LC_DATA_UUID", @"GNOIX_CONTAINER_UUID"]) {
+        const char *v = getenv(key.UTF8String);
+        if (v && v[0]) { containerUUID = [NSString stringWithUTF8String:v]; break; }
+    }
+    if (!containerUUID.length) containerUUID = NSHomeDirectory().lastPathComponent ?: @"";
+    return @{@"ok": @YES,
+             @"pid": @(getpid()),
+             @"bundleId": NSBundle.mainBundle.bundleIdentifier ?: @"",
+             @"physFootprint": @(footprint),
+             @"threadCount": @(threadCount),
+             @"uptime": @(uptime),
+             @"containerUUID": containerUUID,
+             @"home": NSHomeDirectory()};
+}
+
 // -- request handling ------------------------------------------------------
 
 static NSData *LCHandleRequest(NSString *method, NSString *path, NSDictionary *headers, NSData *body) {
@@ -1100,6 +1307,110 @@ static NSData *LCHandleRequest(NSString *method, NSString *path, NSDictionary *h
                 result = d ? LCBinary(d, @"image/jpeg", 200) : LCJSON(@{@"ok": @NO, @"error": @"capture failed"}, 500, nil);
                 dispatch_semaphore_signal(sem);
             });
+        } else if ([purePath isEqualToString:@"/guest/net/capture/start"]) {
+            LCNetCaptureInstall();
+            [gLCNetLock lock];
+            gLCNetCapturing = YES;
+            NSUInteger count = gLCNetEntries.count;
+            [gLCNetLock unlock];
+            result = LCJSON(@{@"ok": @YES, @"capturing": @YES, @"count": @(count),
+                              @"note": @"completion-handler dataTasks only; delegate-based sessions are not captured"},
+                            200, nil);
+        } else if ([purePath isEqualToString:@"/guest/net/capture/stop"]) {
+            if (gLCNetLock) {
+                [gLCNetLock lock];
+                gLCNetCapturing = NO;
+                NSUInteger count = gLCNetEntries.count;
+                [gLCNetLock unlock];
+                result = LCJSON(@{@"ok": @YES, @"capturing": @NO, @"count": @(count)}, 200, nil);
+            } else {
+                result = LCJSON(@{@"ok": @YES, @"capturing": @NO, @"count": @0}, 200, nil);
+            }
+        } else if ([purePath isEqualToString:@"/guest/net/capture/list"]) {
+            NSInteger limit = query[@"limit"] ? [query[@"limit"] integerValue] : 100;
+            if (limit <= 0) limit = 100;
+            NSArray *entries = @[];
+            BOOL capturing = NO;
+            if (gLCNetLock) {
+                [gLCNetLock lock];
+                capturing = gLCNetCapturing;
+                entries = [gLCNetEntries copy];
+                [gLCNetLock unlock];
+            }
+            if ((NSInteger)entries.count > limit) {
+                entries = [entries subarrayWithRange:
+                           NSMakeRange(entries.count - (NSUInteger)limit, (NSUInteger)limit)];
+            }
+            result = LCJSON(@{@"ok": @YES, @"capturing": @(capturing),
+                              @"count": @(entries.count), @"entries": entries}, 200, nil);
+        } else if ([purePath isEqualToString:@"/guest/webview/eval"]) {
+            NSDictionary *spec = body.length ? [NSJSONSerialization JSONObjectWithData:body options:0 error:nil] : @{};
+            if (![spec isKindOfClass:NSDictionary.class]) spec = @{};
+            NSString *js = [spec[@"js"] isKindOfClass:NSString.class] ? spec[@"js"] : nil;
+            NSInteger index = spec[@"index"] ? [spec[@"index"] integerValue] : 0;
+            NSArray<UIView *> *webViews = LCAllWebViews();
+            SEL sel = NSSelectorFromString(@"evaluateJavaScript:completionHandler:");
+            if (!js.length) {
+                result = LCJSON(@{@"ok": @NO, @"error": @"missing js"}, 400, nil);
+            } else if (index < 0 || index >= (NSInteger)webViews.count) {
+                result = LCJSON(@{@"ok": @NO, @"error": @"no WKWebView at index",
+                                  @"index": @(index), @"count": @(webViews.count)}, 400, nil);
+            } else if (![webViews[(NSUInteger)index] respondsToSelector:sel]) {
+                result = LCJSON(@{@"ok": @NO, @"error": @"webview does not respond to evaluateJavaScript"}, 500, nil);
+            } else {
+                asyncPending = YES;
+                __block BOOL signalled = NO;
+                UIView *web = webViews[(NSUInteger)index];
+                typedef void (*LCEvalFn)(id, SEL, NSString *, void (^)(id, NSError *));
+                ((LCEvalFn)objc_msgSend)(web, sel, js, ^(id value, NSError *err) {
+                    if (signalled) return;
+                    signalled = YES;
+                    result = LCJSON(@{@"ok": @(err == nil),
+                                      @"index": @(index),
+                                      @"count": @(webViews.count),
+                                      @"result": LCJSONStringify(value),
+                                      @"resultType": value ? NSStringFromClass([value class]) : @"null",
+                                      @"error": err.localizedDescription ?: @""}, 200, nil);
+                    dispatch_semaphore_signal(sem);
+                });
+            }
+        } else if ([purePath isEqualToString:@"/guest/open_url"]) {
+            NSDictionary *spec = body.length ? [NSJSONSerialization JSONObjectWithData:body options:0 error:nil] : @{};
+            if (![spec isKindOfClass:NSDictionary.class]) spec = @{};
+            NSString *urlString = [spec[@"url"] isKindOfClass:NSString.class] ? spec[@"url"] : nil;
+            NSURL *url = urlString.length ? [NSURL URLWithString:urlString] : nil;
+            // openURL is extension-unavailable; dispatch dynamically like LCApp() does.
+            SEL sel = NSSelectorFromString(@"openURL:options:completionHandler:");
+            if (!url) {
+                result = LCJSON(@{@"ok": @NO, @"error": @"missing or invalid url"}, 400, nil);
+            } else if (!LCApp() || ![LCApp() respondsToSelector:sel]) {
+                result = LCJSON(@{@"ok": @NO, @"error": @"UIApplication openURL unavailable"}, 500, nil);
+            } else {
+                asyncPending = YES;
+                __block BOOL signalled = NO;
+                typedef void (*LCOpenURLFn)(id, SEL, NSURL *, NSDictionary *, void (^)(BOOL));
+                ((LCOpenURLFn)objc_msgSend)(LCApp(), sel, url, @{},
+                                            ^(BOOL opened) {
+                    if (signalled) return;
+                    signalled = YES;
+                    result = LCJSON(@{@"ok": @(opened), @"opened": @(opened),
+                                      @"url": urlString}, 200, nil);
+                    dispatch_semaphore_signal(sem);
+                });
+            }
+        } else if ([purePath isEqualToString:@"/guest/dylibs"]) {
+            uint32_t total = _dyld_image_count();
+            uint32_t cap = total > 1000 ? 1000 : total;
+            NSMutableArray<NSString *> *images = [NSMutableArray arrayWithCapacity:cap];
+            for (uint32_t i = 0; i < cap; i++) {
+                const char *name = _dyld_get_image_name(i);
+                [images addObject:name ? [NSString stringWithUTF8String:name] : @""];
+            }
+            result = LCJSON(@{@"ok": @YES, @"count": @(images.count),
+                              @"total": @(total), @"truncated": @(total > cap),
+                              @"images": images}, 200, nil);
+        } else if ([purePath isEqualToString:@"/guest/process"]) {
+            result = LCJSON(LCProcessInfo(), 200, nil);
         } else {
             result = LCJSON(@{@"ok": @NO, @"error": @"no route"}, 404, nil);
         }

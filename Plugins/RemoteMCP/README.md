@@ -49,7 +49,20 @@ Swift 无稳定 ABI：插件须与宿主同 Swift 工具链大版本构建，api
 及 `launch_app`/`terminate_app` 的 `data_uuid`、`update_app_config` 的 `jit`
 （见分支 `pr/mcp-bridge-extend`）。桥接缺失时对应工具返回 404，其余不受影响。
 
+## 工具（新增）
+
+- 桥接转发（宿主 `executeContainerTool`）：`prefs_list/get/set/delete`、
+  `plist_read/write`、`sqlite_query`、`container_export/import`、`open_url`、
+  `clipboard_get/set`、`notifications_list`、`notification_post`、
+  `process_info`、`keychain_list`（宿主未实现时返回 404，其余不受影响）
+- 客态 sidecar：`net_capture_start/stop/list`（NSURLSession completion-handler
+  型请求抓包，环形 500 条）、`webview_eval`（WKWebView 执行 JS）、
+  `guest_open_url`、`loaded_dylibs`、`guest_process_info`
+- 插件本地：`screenshot_diff`（两图逐像素比较，返回 diffRatio/meanDelta/identical）
+
 ## 已知限制
 
 - `window_action` 的 `nativeAttach` / `statusBar` 宿主无对应 API，返回 501
 - `install_from_url` 任务注册表为内存态，宿主重启后 job_id 失效
+- `net_capture_*` 只抓 completion-handler 型 dataTask；delegate 型
+  URLSession 与无 handler 的 task 抓不到

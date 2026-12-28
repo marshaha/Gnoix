@@ -577,6 +577,41 @@ public final class GnoixGuestClient {
         try await json("/guest/inspect?index=\(index)")
     }
 
+    /// 网络抓包（客态 NSURLSession completion-handler 请求；delegate 型 session 抓不到）。
+    public func netCaptureStart() async throws -> [String: Any] {
+        try await json("/guest/net/capture/start")
+    }
+
+    public func netCaptureStop() async throws -> [String: Any] {
+        try await json("/guest/net/capture/stop")
+    }
+
+    public func netCaptureList(limit: Int = 100) async throws -> [String: Any] {
+        try await json("/guest/net/capture/list?limit=\(limit)")
+    }
+
+    /// 在客态 WKWebView 里执行 JS（index 选第几个，默认 0），返回字符串化结果。
+    public func webviewEval(js: String, index: Int? = nil) async throws -> [String: Any] {
+        var body: [String: Any] = ["js": js]
+        if let index { body["index"] = index }
+        return try await json("/guest/webview/eval", method: "POST", body: body)
+    }
+
+    /// 让客态用 UIApplication openURL 打开 URL（深链等），返回 opened。
+    public func guestOpenURL(_ url: String) async throws -> [String: Any] {
+        try await json("/guest/open_url", method: "POST", body: ["url": url])
+    }
+
+    /// 客态已加载的镜像（dylib/framework）列表，上限 1000。
+    public func loadedDylibs() async throws -> [String: Any] {
+        try await json("/guest/dylibs")
+    }
+
+    /// 客态进程信息：pid / physFootprint / threadCount / uptime / bundleId / containerUUID。
+    public func guestProcessInfo() async throws -> [String: Any] {
+        try await json("/guest/process")
+    }
+
     /// Returns the JPEG bytes; the MCP layer decides whether to hand back a path or an inline image.
     public func screenshot(maxWidth: Int = 600, quality: Int = 70) async throws -> Data {
         try await request("/guest/screenshot?maxWidth=\(maxWidth)&quality=\(quality)")
