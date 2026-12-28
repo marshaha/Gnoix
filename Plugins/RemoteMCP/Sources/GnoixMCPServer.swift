@@ -699,7 +699,8 @@ public enum GnoixMCPVersion {
                 "resign_app_tweaks", "launch_app", "terminate_app", "list_sessions",
                 "focus_session", "host_screenshot", "container_isolation", "signing_status",
                 "list_containers", "create_container", "rename_container", "delete_container",
-                "clone_app", "set_container_isolation"]
+                "clone_app", "set_container_isolation", "list_embedded_tweaks",
+                "toggle_embedded_tweak", "set_shared_tweak_all_apps", "clean_all_tweaks"]
             if bridgeTools.contains(toolName) {
                 guard let bridge = GnoixMCPRegistry.shared.hostBridge else {
                     throw NSError(domain: "GnoixMCP", code: 503, userInfo: [NSLocalizedDescriptionKey: "宿主桥接未注册"])
@@ -712,6 +713,13 @@ public enum GnoixMCPVersion {
             let output: String
             switch toolName {
             case "install_tweak":
+                if arguments["url"] != nil || arguments["path"] != nil || arguments["base64"] != nil {
+                    guard let bridge = GnoixMCPRegistry.shared.hostBridge else {
+                        throw NSError(domain: "GnoixMCP", code: 503, userInfo: [NSLocalizedDescriptionKey: "宿主桥接未注册"])
+                    }
+                    output = try await bridge.executeContainerTool(name: toolName, arguments: arguments)
+                    break
+                }
                 guard let rawFileName = arguments["file_name"] as? String,
                       let base64 = arguments["base64_content"] as? String,
                       let tweakData = Data(base64Encoded: base64) else {
@@ -1126,7 +1134,7 @@ public enum GnoixMCPVersion {
             ],
             [
                 "name": "install_tweak",
-                "description": "向指定沙盒应用或公共沙盒插件库中写入并安装新的 Dylib 文件（通过 Base64 编码传递）。",
+                "description": "安装插件到指定应用或公共库：url 下载 / path 设备路径 / base64+file_name / base64_content+file_name；shared 或 is_shared=true 为公共插件。",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
@@ -1145,9 +1153,12 @@ public enum GnoixMCPVersion {
                         "is_shared": [
                             "type": "boolean",
                             "description": "是否安装为公共插件"
-                        ]
-                    ],
-                    "required": ["file_name", "base64_content"]
+                        ],
+                        "shared": ["type": "boolean", "description": "同 is_shared"],
+                        "url": ["type": "string", "description": "插件下载地址"],
+                        "path": ["type": "string", "description": "设备上的插件文件路径"],
+                        "base64": ["type": "string", "description": "插件 Base64（配 file_name）"]
+                    ]
                 ]
             ],
             [
@@ -1558,6 +1569,26 @@ public enum GnoixMCPVersion {
                 "name": "set_container_isolation",
                 "description": "设置容器隔离：isolate_app_group / spoof_idfv，下次启动生效（宿主桥接）。",
                 "inputSchema": ["type": "object", "properties": ["app_id": ["type": "string"], "data_uuid": ["type": "string"], "isolate_app_group": ["type": "boolean"], "spoof_idfv": ["type": "boolean"]], "required": ["app_id", "data_uuid"]]
+            ],
+            [
+                "name": "list_embedded_tweaks",
+                "description": "列出应用 .app 内嵌插件（Frameworks 内 dylib）：id/name/fileName/size/isEnabled（宿主桥接）。",
+                "inputSchema": ["type": "object", "properties": ["app_id": ["type": "string"]], "required": ["app_id"]]
+            ],
+            [
+                "name": "toggle_embedded_tweak",
+                "description": "启用/停用应用内嵌插件（宿主桥接）。",
+                "inputSchema": ["type": "object", "properties": ["app_id": ["type": "string"], "tweak_id": ["type": "string"], "enabled": ["type": "boolean"]], "required": ["app_id", "tweak_id"]]
+            ],
+            [
+                "name": "set_shared_tweak_all_apps",
+                "description": "公共插件对全部应用启用/停用（宿主桥接）。",
+                "inputSchema": ["type": "object", "properties": ["tweak_id": ["type": "string"], "enabled": ["type": "boolean"]], "required": ["tweak_id"]]
+            ],
+            [
+                "name": "clean_all_tweaks",
+                "description": "清理应用全部独立插件（宿主桥接）。",
+                "inputSchema": ["type": "object", "properties": ["app_id": ["type": "string"]], "required": ["app_id"]]
             ],
             [
                 "name": "windows",
