@@ -43,12 +43,13 @@ Swift 无稳定 ABI：插件须与宿主同 Swift 工具链大版本构建，api
 ## 桥接依赖
 
 宿主工具走 `executeContainerTool`。除上游已有 9 项外，本插件还用到
-`list_sessions` / `focus_session` / `host_screenshot` / `container_isolation` /
-`signing_status` 及 `launch_app`/`terminate_app` 的 `data_uuid` 参数
-（见分支 `pr/mcp-bridge-extend`）。桥接缺失时对应工具返回 501/404，其余不受影响。
+`list_sessions`（含 frame/scale）/ `focus_session` / `host_screenshot` /
+`container_isolation` / `signing_status` / `install_ipa` / `install_from_url` /
+`job_status` / `uninstall_app` / `keepalive` / `window_action` 全动作集，
+及 `launch_app`/`terminate_app` 的 `data_uuid`、`update_app_config` 的 `jit`
+（见分支 `pr/mcp-bridge-extend`）。桥接缺失时对应工具返回 404，其余不受影响。
 
-## 已知缺口（TODO bridge-gap）
+## 已知限制
 
-- `install_ipa` / `install_from_url` / `job_status` / `uninstall_app` / `keepalive`
-- `window_action` 除 focus/close 外的动作（scale/maximize/minimize/pip/restart…）
-- `app_config` 的 `jit` 字段；`windows` 的窗口几何字段（frame/scale）
+- `window_action` 的 `nativeAttach` / `statusBar` 宿主无对应 API，返回 501
+- `install_from_url` 任务注册表为内存态，宿主重启后 job_id 失效

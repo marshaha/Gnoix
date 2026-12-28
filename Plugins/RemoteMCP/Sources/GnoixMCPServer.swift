@@ -904,30 +904,18 @@ public enum GnoixMCPVersion {
 
             // MARK: - 宿主侧能力（窗口 / 安装 / 截图 / 宿主 UI / 运维）
             case "windows":
-                // 桥接 list_sessions（字段为其子集：无 frame/scale 等窗口几何）
+                // 桥接 list_sessions（含 frame/scale 窗口几何）
                 guard let bridge = GnoixMCPRegistry.shared.hostBridge else {
                     throw NSError(domain: "GnoixMCP", code: 503, userInfo: [NSLocalizedDescriptionKey: "宿主桥接未注册"])
                 }
                 output = try await bridge.executeContainerTool(name: "list_sessions", arguments: arguments)
 
             case "window_action":
-                // 仅 focus/close 可经桥接；其余动作（scale/maximize/minimize/pip/restart 等）
-                // TODO(bridge-gap): 需宿主扩 window_action 工具
-                guard let winId = (arguments["id"] as? String) ?? (arguments["data_uuid"] as? String),
-                      let action = arguments["action"] as? String else {
-                    throw NSError(domain: "GnoixMCP", code: 400, userInfo: [NSLocalizedDescriptionKey: "需要 id（dataUUID）与 action"])
-                }
+                // 全部动作经桥接 window_action（focus/close/minimize/maximize/pip/rotate/scale/keepalive/restart/url/nativeWindow/savePreference/memoryWarning/closeAll）
                 guard let bridge = GnoixMCPRegistry.shared.hostBridge else {
                     throw NSError(domain: "GnoixMCP", code: 503, userInfo: [NSLocalizedDescriptionKey: "宿主桥接未注册"])
                 }
-                switch action {
-                case "focus", "restore":
-                    output = try await bridge.executeContainerTool(name: "focus_session", arguments: ["data_uuid": winId])
-                case "close", "terminate":
-                    output = try await bridge.executeContainerTool(name: "terminate_app", arguments: ["data_uuid": winId])
-                default:
-                    throw NSError(domain: "GnoixMCP", code: 501, userInfo: [NSLocalizedDescriptionKey: "window_action=\(action) 桥接未支持（TODO: 扩宿主桥接）"])
-                }
+                output = try await bridge.executeContainerTool(name: "window_action", arguments: arguments)
 
             case "app_detail":
                 guard let bridge = GnoixMCPRegistry.shared.hostBridge else {
@@ -936,15 +924,17 @@ public enum GnoixMCPVersion {
                 output = try await bridge.executeContainerTool(name: "get_app_info", arguments: arguments)
 
             case "app_config":
-                // launch_mode/pin 经桥接；jit 字段桥接未支持（TODO: 扩 update_app_config）
+                // launch_mode/pin/jit 经桥接 update_app_config
                 guard let bridge = GnoixMCPRegistry.shared.hostBridge else {
                     throw NSError(domain: "GnoixMCP", code: 503, userInfo: [NSLocalizedDescriptionKey: "宿主桥接未注册"])
                 }
                 output = try await bridge.executeContainerTool(name: "update_app_config", arguments: arguments)
 
             case "install_ipa", "install_from_url", "job_status", "uninstall_app", "keepalive":
-                // TODO(bridge-gap): 需宿主扩 install_ipa/uninstall_app/set_keepalive 工具后在此转发
-                throw NSError(domain: "GnoixMCP", code: 501, userInfo: [NSLocalizedDescriptionKey: "\(toolName) 桥接未支持（TODO: 扩宿主桥接）"])
+                guard let bridge = GnoixMCPRegistry.shared.hostBridge else {
+                    throw NSError(domain: "GnoixMCP", code: 503, userInfo: [NSLocalizedDescriptionKey: "宿主桥接未注册"])
+                }
+                output = try await bridge.executeContainerTool(name: toolName, arguments: arguments)
 
             case "screenshot":
                 guard let bridge = GnoixMCPRegistry.shared.hostBridge else {
