@@ -104,7 +104,6 @@ public enum GnoixMCPVersion {
     @Published public var errorMessage: String? = nil
     
     private var listenFD: Int32 = -1
-    private var extraListeners: [NWListener] = []
     private let serverQueue = DispatchQueue(label: "cn.oily.gnoix.mcp.queue", qos: .userInitiated)
     
     /// 鉴权用令牌副本：跨队列读写需加锁，避免 String 缓冲区的并发访问
@@ -2029,9 +2028,9 @@ public enum GnoixMCPVersion {
             "Content-Length: 0",
             "\r\n"
         ].joined(separator: "\r\n")
-        connection.send(content: headers.data(using: .utf8), completion: .contentProcessed { _ in
+        connection.send(headers.data(using: .utf8) ?? Data()) {
             connection.cancel()
-        })
+        }
     }
     
     private func sendUnauthorizedResponse(_ connection: MCPConn) {
