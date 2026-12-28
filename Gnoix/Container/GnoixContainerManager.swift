@@ -1964,10 +1964,8 @@ public final class GnoixContainerManager: ObservableObject {
                 ?? bundleId
             info["name"] = fallback.isEmpty ? bundleId : fallback
         }
-        // 新容器默认隔离 App Group + 伪装 IDFV：否则多开实例共享 App Group 容器
-        // （登录态常放这里，如 Muse）与 identifierForVendor，看起来完全没隔离。
-        // 存量容器保留原值不静默迁移（切过去等于换一份 App Group 数据，需重新登录），
-        // 可在「多数据容器」页逐容器手动开启。
+        // 新容器默认隔离 App Group + 伪装 IDFV：否则多开实例共享 App Group 容器与 identifierForVendor，容易串号。
+        // 存量容器保留原值、不静默迁移，避免切过去后旧共享目录里的登录态丢失。
         let isBrandNewContainer = !existedBefore && !containerInfoExisted
         if info["isolateAppGroup"] == nil { info["isolateAppGroup"] = isBrandNewContainer }
         if info["spoofIdentifierForVendor"] == nil { info["spoofIdentifierForVendor"] = isBrandNewContainer }
@@ -2590,7 +2588,7 @@ public final class GnoixContainerManager: ObservableObject {
     /// 保留先到者，其余重新分配空闲组（下次启动生效，需重新登录）。
     public func repairDuplicateKeychainGroups() {
         let fm = FileManager.default
-        let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Data/Application", isDirectory: true)
+        let base = fm.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Data/Application", isDirectory: true)
         guard let dirs = try? fm.contentsOfDirectory(at: base, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { return }
         var owner: [Int: String] = [:]
         var used = Set<Int>()
@@ -2598,7 +2596,7 @@ public final class GnoixContainerManager: ObservableObject {
         for dir in dirs.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
             let url = dir.appendingPathComponent("LCContainerInfo.plist")
             guard let data = try? Data(contentsOf: url),
-                  var info = (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? [String: Any] else { continue }
+                  let info = (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? [String: Any] else { continue }
             let group = (info["keychainGroupId"] as? NSNumber)?.intValue ?? 0
             if owner[group] == nil {
                 owner[group] = dir.lastPathComponent
@@ -2673,6 +2671,10 @@ public final class GnoixContainerManager: ObservableObject {
                 return
             }
         }
+
+        repairDuplicateKeychainGroups()
+        repairInheritedContainerLists()
+        ContainerDataProfileManager.shared.invalidateProfileNameCache()
 
         // 自动平铺迁移：如果检测到旧版嵌套 Documents/Applications/<UUID>/*.app，自动平铺移动至 Documents/Applications/*.app
         for folderURL in subdirs {
@@ -3312,7 +3314,7 @@ public final class GnoixContainerManager: ObservableObject {
                     finalDisplayName = cleanedOverrideName.isEmpty ? targetApp.name : appName
                     folderUUID = targetApp.dataUUID
 
-                    // 若目标应用正在多任务中运行，先结束其子进程释放文件句柄后再覆盖
+                    // 若目标应用正在多任务中运行，先结束其全部子进程释放文件句柄后再覆盖
                     await MainActor.run {
                         for running in GnoixMultitaskManager.shared.allSessions(forFolderName: targetApp.folderName) {
                             GnoixMultitaskManager.shared.terminateSession(running.id)

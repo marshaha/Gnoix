@@ -11,6 +11,7 @@ import Combine
 import AVKit
 import AVFoundation
 import Kingfisher
+import GnoixPluginKit
 
 @MainActor
 public final class GnoixMultitaskSession: ObservableObject, Identifiable {
@@ -621,6 +622,23 @@ public final class GnoixMultitaskManager: NSObject, ObservableObject {
             ? ud.bool(forKey: Self.hideStatusBarInFullscreenKey) : false
         self.autoCollapseDockOnFullscreen = ud.object(forKey: Self.autoCollapseDockOnFullscreenKey) != nil
             ? ud.bool(forKey: Self.autoCollapseDockOnFullscreenKey) : true
+        // v4 一次性纠偏：旧版本默认值曾把每个已打开应用的每应用偏好写成 keepAlive=false，
+        // 导致升级后即使用户已开启全局默认保活，历史应用仍会在切后台时被暂停/回收。
+        let perAppKeepAliveMigrationKey = "GnoixMultitask_KeepAlivePerAppMigrated_v4"
+        if !ud.bool(forKey: perAppKeepAliveMigrationKey) {
+            ud.set(true, forKey: perAppKeepAliveMigrationKey)
+            let prefsKey = "GnoixMultitask_PerAppWindowPrefs_v1"
+            if let data = ud.data(forKey: prefsKey),
+               var all = try? JSONDecoder().decode([String: GnoixAppWindowPreference].self, from: data),
+               !all.isEmpty {
+                for key in all.keys {
+                    all[key]?.keepAliveInBackground = true
+                }
+                if let fixed = try? JSONEncoder().encode(all) {
+                    ud.set(fixed, forKey: prefsKey)
+                }
+            }
+        }
         self.defaultDockCollapsed = ud.object(forKey: Self.defaultDockCollapsedKey) != nil
             ? ud.bool(forKey: Self.defaultDockCollapsedKey) : false
         let savedOpacity = ud.object(forKey: Self.collapsedDockOpacityKey) != nil
@@ -857,9 +875,11 @@ public final class GnoixMultitaskManager: NSObject, ObservableObject {
                 session.sceneVC.setSceneForeground(false)
             }
         }
-        // 释放宿主图片内存，降低后台被 jetsam 的概率（回到前台会按需重新加载）
+        // 释放宿主图片/网络/模块缓存，降低后台被 jetsam 的概率（回到前台会按需重新加载）
         ImageCache.default.clearMemoryCache()
         KingfisherManager.shared.cache.clearMemoryCache()
+        URLCache.shared.removeAllCachedResponses()
+        ShellMemoryPressureCenter.shared.broadcast()
         // FBScene.foreground 只能让客态以为在前台；宿主自身若被 iOS 挂起，
         // RunningBoard 仍会很快杀掉扩展。这里启动静音后台音频，把宿主保持为后台音频进程。
         MultitaskBackgroundKeepAlive.shared.update(for: sessions)

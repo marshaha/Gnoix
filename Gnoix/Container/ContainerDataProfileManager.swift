@@ -138,19 +138,33 @@ public final class ContainerDataProfileManager {
         }
     }
 
-    // MARK: - 列表/切换器入口（轻量读取，不算目录大小）
+    // MARK: - 列表/切换器入口（带内存缓存，避免 SwiftUI 重绘时反复读盘）
 
+    private let cacheLock = NSLock()
+    private var profileRefsCache: [String: [(uuid: String, name: String)]] = [:]
     private var profileNameCache: [String: String] = [:]
 
     /// 仅读 LCAppInfo 的容器清单（uuid+name），供 App 列表展开与切换器标注。
     public func profileRefs(for app: ContainerAppItem) -> [(uuid: String, name: String)] {
+        cacheLock.lock()
+        if let cached = profileRefsCache[app.folderName] {
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
+
         let info = readLCInfo(for: app)
         let raw = info["GnoixDataContainers"] as? [[String: Any]] ?? []
-        return raw.compactMap { entry in
+        let refs = raw.compactMap { entry -> (uuid: String, name: String)? in
             guard let uuid = entry["uuid"] as? String, !uuid.isEmpty else { return nil }
             let name = (entry["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             return (uuid, (name?.isEmpty == false) ? name! : "数据容器")
         }
+
+        cacheLock.lock()
+        profileRefsCache[app.folderName] = refs
+        cacheLock.unlock()
+        return refs
     }
 
     /// App 列表展开：多容器应用除默认入口外，每个容器一个「App · 容器名」入口。
@@ -182,7 +196,13 @@ public final class ContainerDataProfileManager {
     public func displayName(for app: ContainerAppItem, dataUUID: String) -> String {
         if app.name.contains(" · ") { return app.name }
         let key = "\(app.folderName)#\(dataUUID)"
-        if let cached = profileNameCache[key] { return cached }
+        cacheLock.lock()
+        if let cached = profileNameCache[key] {
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
+
         let refs = profileRefs(for: app)
         let result: String
         if refs.count > 1, let ref = refs.first(where: { $0.uuid == dataUUID }) {
@@ -190,11 +210,19 @@ public final class ContainerDataProfileManager {
         } else {
             result = app.name
         }
+
+        cacheLock.lock()
         profileNameCache[key] = result
+        cacheLock.unlock()
         return result
     }
 
-    public func invalidateProfileNameCache() { profileNameCache.removeAll() }
+    public func invalidateProfileNameCache() {
+        cacheLock.lock()
+        profileNameCache.removeAll()
+        profileRefsCache.removeAll()
+        cacheLock.unlock()
+    }
 
     @discardableResult
     public func createProfile(for app: ContainerAppItem, name: String) -> ContainerDataProfile {
@@ -238,6 +266,7 @@ public final class ContainerDataProfileManager {
         var info = readLCInfo(for: app)
         info["LCDataUUID"] = uuid
         writeLCInfo(info, for: app)
+        invalidateProfileNameCache()
         GnoixContainerService.shared.scanInstalledApps()
         NSLog("[DataProfile] 🔄 已切换《%@》默认数据容器为: %@", app.name, uuid)
     }
@@ -275,6 +304,7 @@ public final class ContainerDataProfileManager {
             info["LCDataUUID"] = fallback
         }
         writeLCInfo(info, for: app)
+        invalidateProfileNameCache()
 
         clearIsolatedKeychain(for: uuid, app: app)
         try? FileManager.default.removeItem(at: dataFolderURL(for: uuid))

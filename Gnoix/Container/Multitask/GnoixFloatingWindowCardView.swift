@@ -413,7 +413,7 @@ final class GnoixFloatingWindowCardView: UIView {
 
             completion(elements)
         }
-        return UIMenu(title: session.app.name, children: [deferred])
+        return UIMenu(title: session.displayName, children: [deferred])
     }
 
     func mountSceneViewController(_ sceneVC: LCMultitaskSceneViewController) {
