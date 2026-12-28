@@ -17,6 +17,7 @@
 //
 
 #import <Foundation/Foundation.h>
+#import <Security/Security.h>
 #import <UIKit/UIKit.h>
 #include <unistd.h>   // access(), dup2()
 #include <string.h>
@@ -158,7 +159,42 @@ static NSDictionary *LCGuestEnvDiagnostics(void) {
         NSURL *u = [NSFileManager.defaultManager containerURLForSecurityApplicationGroupIdentifier:gid];
         if (u) appGroupPaths[gid] = u.path;
     }
+    // Keychain 隔离探针：写入以本容器 UUID 为值的标记项，再读回全部同 service 项。
+    // hook 生效时每容器只看到自己组里的标记（agrp=...shared.<id>, alis=容器UUID）；
+    // hook 未装/组撞号时两分身看到同一项、值被最后启动者覆盖。
+    NSString *containerUUID = NSHomeDirectory().lastPathComponent ?: @"";
+    NSDictionary *probeQuery = @{
+        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrService: @"gnoix.isolation.probe",
+        (__bridge id)kSecAttrAccount: @"marker"
+    };
+    SecItemDelete((__bridge CFDictionaryRef)probeQuery);
+    NSMutableDictionary *probeAdd = probeQuery.mutableCopy;
+    probeAdd[(__bridge id)kSecValueData] = [containerUUID dataUsingEncoding:NSUTF8StringEncoding];
+    OSStatus probeAddStatus = SecItemAdd((__bridge CFDictionaryRef)probeAdd, NULL);
+    NSMutableDictionary *probeRead = probeQuery.mutableCopy;
+    probeRead[(__bridge id)kSecReturnAttributes] = @YES;
+    probeRead[(__bridge id)kSecReturnData] = @YES;
+    probeRead[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitAll;
+    CFTypeRef probeResult = NULL;
+    OSStatus probeReadStatus = SecItemCopyMatching((__bridge CFDictionaryRef)probeRead, &probeResult);
+    NSMutableArray *probeItems = [NSMutableArray array];
+    if (probeResult) {
+        for (NSDictionary *item in (__bridge NSArray *)probeResult) {
+            NSData *v = item[(__bridge id)kSecValueData];
+            [probeItems addObject:@{
+                @"agrp": item[(__bridge id)kSecAttrAccessGroup] ?: @"",
+                @"alis": item[@"alis"] ?: @"",
+                @"value": v ? ([[NSString alloc] initWithData:v encoding:NSUTF8StringEncoding] ?: @"") : @""
+            }];
+        }
+        CFRelease(probeResult);
+    }
+    NSDictionary *keychainProbe = @{
+        @"addStatus": @(probeAddStatus), @"readStatus": @(probeReadStatus), @"items": probeItems
+    };
     return @{
+        @"keychainProbe": keychainProbe,
         @"identifierForVendor": UIDevice.currentDevice.identifierForVendor.UUIDString ?: @"",
         @"containerInfo": containerInfo,
         @"appGroupPaths": appGroupPaths,
