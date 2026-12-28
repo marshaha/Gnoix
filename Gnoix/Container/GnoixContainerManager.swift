@@ -1964,8 +1964,17 @@ public final class GnoixContainerManager: ObservableObject {
                 ?? bundleId
             info["name"] = fallback.isEmpty ? bundleId : fallback
         }
-        if info["isolateAppGroup"] == nil { info["isolateAppGroup"] = false }
-        if info["spoofIdentifierForVendor"] == nil { info["spoofIdentifierForVendor"] = false }
+        // 新容器默认隔离 App Group + 伪装 IDFV：否则多开实例共享 App Group 容器
+        // （登录态常放这里，如 Muse）与 identifierForVendor，看起来完全没隔离。
+        // 存量容器保留原值不静默迁移（切过去等于换一份 App Group 数据，需重新登录），
+        // 可在「多数据容器」页逐容器手动开启。
+        let isBrandNewContainer = !existedBefore && !containerInfoExisted
+        if info["isolateAppGroup"] == nil { info["isolateAppGroup"] = isBrandNewContainer }
+        if info["spoofIdentifierForVendor"] == nil { info["spoofIdentifierForVendor"] = isBrandNewContainer }
+        if (info["spoofIdentifierForVendor"] as? Bool) == true,
+           ((info["spoofedIdentifierForVendor"] as? String) ?? "").isEmpty {
+            info["spoofedIdentifierForVendor"] = UUID().uuidString
+        }
         info["bundleId"] = bundleId
 
         let changed = !containerInfoExisted || !NSDictionary(dictionary: info).isEqual(to: originalInfo)
@@ -3275,7 +3284,7 @@ public final class GnoixContainerManager: ObservableObject {
 
                     // 若目标应用正在多任务中运行，先结束其子进程释放文件句柄后再覆盖
                     await MainActor.run {
-                        if let running = GnoixMultitaskManager.shared.activeSession(for: targetApp) {
+                        for running in GnoixMultitaskManager.shared.allSessions(forFolderName: targetApp.folderName) {
                             GnoixMultitaskManager.shared.terminateSession(running.id)
                         }
                     }
@@ -4205,6 +4214,14 @@ public final class GnoixContainerManager: ObservableObject {
 
         guard inFlightLaunchAppId == nil else { return }
         inFlightLaunchAppId = app.id
+
+        // 经典单开读 LCDataUUID：从容器入口启动时先切默认容器
+        if !useMultitask {
+            let diskUUID = GnoixContainerService.shared.readAppInfo(folderName: app.folderName)?["LCDataUUID"] as? String
+            if let diskUUID, !diskUUID.isEmpty, diskUUID != app.dataUUID {
+                ContainerDataProfileManager.shared.setActiveProfile(app.dataUUID, for: app)
+            }
+        }
 
         if targetJIT && !Self.isHostJITEnabled() && !useMultitask {
             if AutoSignManager.shared.pairingFile == nil || (requiresTXMDebugger && !canUseBuiltInSingleOpenTXM) {
