@@ -51,6 +51,8 @@ public enum GnoixMCPVersion {
     @Published public var errorMessage: String? = nil
     
     private var listener: NWListener?
+    /// VPN/utun 接口（如 Tailscale 100.x）专用监听：默认 NWListener 在部分系统上不接 utun 入站
+    private var vpnListener: NWListener?
     private let serverQueue = DispatchQueue(label: "cn.oily.gnoix.mcp.queue", qos: .userInitiated)
     
     /// 鉴权用令牌副本：跨队列读写需加锁，避免 String 缓冲区的并发访问
@@ -200,6 +202,8 @@ public enum GnoixMCPVersion {
         do {
             let tcpParams = NWParameters.tcp
             tcpParams.allowLocalEndpointReuse = true
+            tcpParams.prohibitedInterfaceTypes = []
+            tcpParams.includePeerToPeer = true
             
             guard let nwPort = NWEndpoint.Port(rawValue: self.port) else {
                 errorMessage = "无效端口号: \(self.port)"
@@ -236,6 +240,25 @@ public enum GnoixMCPVersion {
             
             nwListener.start(queue: serverQueue)
             self.listener = nwListener
+
+            // 第二监听：requiredInterfaceType=.other 覆盖 VPN/utun（Tailscale 100.64/10 等），
+            // 与默认监听同端口（allowLocalEndpointReuse）。失败不影响 LAN 监听。
+            let vpnParams = NWParameters.tcp
+            vpnParams.allowLocalEndpointReuse = true
+            vpnParams.requiredInterfaceType = .other
+            vpnParams.includePeerToPeer = true
+            if let vpn = try? NWListener(using: vpnParams, on: nwPort) {
+                vpn.newConnectionHandler = { [weak self] connection in
+                    self?.handleNewConnection(connection)
+                }
+                vpn.stateUpdateHandler = { state in
+                    if case .ready = state {
+                        NSLog("[GnoixMCP] 🚀 VPN/utun 监听已就绪（Tailscale 等 100.x 可达）")
+                    }
+                }
+                vpn.start(queue: serverQueue)
+                self.vpnListener = vpn
+            }
             DispatchQueue.main.async {
                 UserDefaults.standard.set(true, forKey: Self.mcpEnabledKey)
             }
@@ -251,6 +274,8 @@ public enum GnoixMCPVersion {
         guard isRunning || listener != nil else { return }
         listener?.cancel()
         listener = nil
+        vpnListener?.cancel()
+        vpnListener = nil
         
         // SSE 集合只在 serverQueue 上操作，这里必须切到同一队列，避免并发读写 Dictionary
         serverQueue.async { [weak self] in
@@ -2033,6 +2058,17 @@ public enum GnoixMCPVersion {
     // MARK: - 获取本机局域网 Wi-Fi IP
     
     public static func getDeviceWiFiOrLocalIP() -> String {
-        NetworkInterface.primaryLANIPv4() ?? "127.0.0.1"
+        // 优先 Tailscale 等 CGNAT 100.64/10 的 utun 地址（跨网可达），其次局域网
+        if let utun = NetworkInterface.ipv4Entries().first(where: {
+            $0.name.hasPrefix("utun") && $0.isActive && Self.isCGNAT100($0.address)
+        }) {
+            return utun.address
+        }
+        return NetworkInterface.primaryLANIPv4() ?? "127.0.0.1"
+    }
+
+    private static func isCGNAT100(_ ip: String) -> Bool {
+        let parts = ip.split(separator: ".").compactMap { Int($0) }
+        return parts.count == 4 && parts[0] == 100 && (64...127).contains(parts[1])
     }
 }
