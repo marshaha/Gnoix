@@ -45,6 +45,25 @@ public enum GnoixMCPVersion {
     @Published public private(set) var isRunning: Bool = false
     @Published public private(set) var port: UInt16 = defaultPort
     @Published public private(set) var localIP: String = "127.0.0.1"
+    /// 全部可达地址（LAN + Tailscale 等 utun），UI 可选端点展示/复制用哪一个；
+    /// 监听本身逐地址全绑，选择只影响展示与复制的配置。
+    @Published public private(set) var bindIPs: [String] = []
+    private static let selectedIPKey = "Gnoix_MCP_Selected_IP"
+
+    public func selectIP(_ ip: String) {
+        localIP = ip
+        UserDefaults.standard.set(ip, forKey: Self.selectedIPKey)
+    }
+
+    public func refreshBindIPs() {
+        bindIPs = Self.allBindableIPv4()
+        let saved = UserDefaults.standard.string(forKey: Self.selectedIPKey)
+        if let saved, bindIPs.contains(saved) {
+            localIP = saved
+        } else {
+            localIP = Self.getDeviceWiFiOrLocalIP()
+        }
+    }
     /// 供 UI 展示的访问令牌（实际鉴权读取加锁副本 authToken）
     @Published public private(set) var accessToken: String = ""
     @Published public private(set) var auditLogs: [GnoixMCPAuditLog] = []
@@ -218,7 +237,7 @@ public enum GnoixMCPVersion {
                     switch state {
                     case .ready:
                         self.isRunning = true
-                        self.localIP = Self.getDeviceWiFiOrLocalIP()
+                        self.refreshBindIPs()
                         self.recordLog(clientIP: "Local", method: "SYSTEM", toolName: nil, summary: "MCP 服务已在端口 \(self.port) 成功启动", isError: false)
                         NSLog("[GnoixMCP] 🚀 MCP 服务已启动于端口 %d", self.port)
                     case .failed(let err):
