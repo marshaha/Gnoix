@@ -1097,6 +1097,28 @@ public enum GnoixMCPVersion {
                 output = jsonText(try await GnoixGuestClient.shared.inspect(index: index))
 
             // MARK: - 宿主侧能力（窗口 / 安装 / 截图 / 宿主 UI / 运维）
+            case "container_isolation":
+                // 多开隔离诊断：每个应用/数据容器的 LCContainerInfo 实际值
+                let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                var rows: [[String: Any]] = []
+                for app in cm.installedApps {
+                    for profile in ContainerDataProfileManager.shared.listProfiles(for: app) {
+                        let infoURL = docs.appendingPathComponent("Data/Application/\(profile.id)/LCContainerInfo.plist")
+                        let info = (try? Data(contentsOf: infoURL)).flatMap {
+                            (try? PropertyListSerialization.propertyList(from: $0, options: [], format: nil)) as? [String: Any]
+                        } ?? [:]
+                        rows.append([
+                            "app": app.name, "folderName": app.folderName, "bundleId": app.bundleId,
+                            "profile": profile.name, "dataUUID": profile.id, "isActive": profile.isActive,
+                            "keychainGroupId": info["keychainGroupId"] ?? NSNull(),
+                            "isolateAppGroup": info["isolateAppGroup"] ?? NSNull(),
+                            "spoofIdentifierForVendor": info["spoofIdentifierForVendor"] ?? NSNull(),
+                            "spoofedIdentifierForVendor": info["spoofedIdentifierForVendor"] ?? NSNull()
+                        ])
+                    }
+                }
+                output = jsonText(rows)
+
             case "windows":
                 output = jsonText(GnoixMCPHostKit.shared.windows())
 
@@ -1721,6 +1743,11 @@ public enum GnoixMCPVersion {
                     "properties": ["index": ["type": "integer"]],
                     "required": ["index"]
                 ]
+            ],
+            [
+                "name": "container_isolation",
+                "description": "多开隔离诊断：列出每个应用每个数据容器的 dataUUID、keychainGroupId、isolateAppGroup、spoofIdentifierForVendor 实际落盘值。",
+                "inputSchema": ["type": "object", "properties": [:]]
             ],
             [
                 "name": "windows",

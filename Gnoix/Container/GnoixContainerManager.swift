@@ -3561,6 +3561,9 @@ public final class GnoixContainerManager: ObservableObject {
                 }
 
                 _ = try Self.createContainerDataDirectory(uuid: newUUID, bundleId: app.bundleId, baseDirectory: targetDataDir, fileManager: fm)
+                // 多开即隔离：源容器也打开 App Group 隔离 + IDFV 伪装（下次启动生效，需重新登录），
+                // 否则源应用继续写共享 App Group，分身登录会覆盖源账号。
+                ContainerDataProfileManager.shared.setIsolation(for: app.dataUUID, isolateAppGroup: true, spoofIdentifierForVendor: true)
                 return (true, "🎉 已成功创建独立多开分身《\(cloneDisplayName)》！拥有完全独立的账号与沙盒空间。")
             } catch {
                 try? fm.removeItem(at: candidateDest)

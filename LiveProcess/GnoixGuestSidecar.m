@@ -147,7 +147,21 @@ static NSDictionary *LCGuestEnvDiagnostics(void) {
     NSString *logPath = LCGuestLogPathForPid();
     NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:logPath error:nil];
     NSString *lcHome = getenv("LC_HOME_PATH") ? [NSString stringWithUTF8String:getenv("LC_HOME_PATH")] : @"";
+    // 多开隔离诊断：实际生效的 LCContainerInfo、IDFV、App Group 落点
+    NSDictionary *containerInfo = [NSDictionary dictionaryWithContentsOfFile:
+        [NSHomeDirectory() stringByAppendingPathComponent:@"LCContainerInfo.plist"]] ?: @{};
+    NSString *bundleId = NSBundle.mainBundle.bundleIdentifier ?: @"";
+    NSMutableDictionary *appGroupPaths = [NSMutableDictionary dictionary];
+    for (NSString *gid in @[[@"group." stringByAppendingString:bundleId],
+                             [@"group.com.facebook." stringByAppendingString:bundleId.lastPathComponent ?: @""],
+                             @"group.com.facebook.hatch"]) {
+        NSURL *u = [NSFileManager.defaultManager containerURLForSecurityApplicationGroupIdentifier:gid];
+        if (u) appGroupPaths[gid] = u.path;
+    }
     return @{
+        @"identifierForVendor": UIDevice.currentDevice.identifierForVendor.UUIDString ?: @"",
+        @"containerInfo": containerInfo,
+        @"appGroupPaths": appGroupPaths,
         @"home": NSHomeDirectory(),
         @"lcHome": lcHome,
         @"logDir": logDir ?: @"",
