@@ -980,7 +980,8 @@ public enum GnoixMCPVersion {
                 }
                 output = try await bridge.executeContainerTool(name: "update_app_config", arguments: arguments)
 
-            case "install_ipa", "install_from_url", "job_status", "uninstall_app", "keepalive":
+            case "install_ipa", "install_from_url", "job_status", "uninstall_app", "keepalive",
+                 "sign_ipa", "list_app_extensions":
                 guard let bridge = GnoixMCPRegistry.shared.hostBridge else {
                     throw NSError(domain: "GnoixMCP", code: 503, userInfo: [NSLocalizedDescriptionKey: "宿主桥接未注册"])
                 }
@@ -1678,19 +1679,67 @@ public enum GnoixMCPVersion {
                     "properties": [
                         "ipa_base64": ["type": "string"],
                         "file_name": ["type": "string"],
-                        "ipa_path": ["type": "string", "description": "设备上的绝对路径（与 ipa_base64 二选一）"]
+                        "ipa_path": ["type": "string", "description": "设备上的绝对路径（与 ipa_base64 二选一）"],
+                        "install_settings": [
+                            "type": "object",
+                            "description": "安装设置（可选）：display_name/icon_png_base64/bundle_id/version/enable_file_sharing/remove_device_restrictions/minimum_os_version/remove_watch_app/shared_tweaks[]/tweak_files[{path}|{base64,file_name}]/sandbox_mode(overwrite|clone)/launch_mode(default|classic|multitask)/enable_jit/strip_plugins",
+                            "properties": [
+                                "display_name": ["type": "string"],
+                                "icon_png_base64": ["type": "string"],
+                                "bundle_id": ["type": "string"],
+                                "version": ["type": "string"],
+                                "enable_file_sharing": ["type": "boolean"],
+                                "remove_device_restrictions": ["type": "boolean"],
+                                "minimum_os_version": ["type": "string"],
+                                "remove_watch_app": ["type": "boolean"],
+                                "shared_tweaks": ["type": "array", "items": ["type": "string"]],
+                                "tweak_files": ["type": "array", "items": ["type": "object"]],
+                                "sandbox_mode": ["type": "string", "enum": ["overwrite", "clone"]],
+                                "launch_mode": ["type": "string", "enum": ["default", "classic", "multitask"]],
+                                "enable_jit": ["type": "boolean"],
+                                "strip_plugins": ["type": "boolean"]
+                            ]
+                        ]
                     ]
                 ]
             ],
             [
                 "name": "install_from_url",
-                "description": "让设备自己下载并安装 IPA，返回 job_id，用 job_status 轮询进度。",
-                "inputSchema": ["type": "object", "properties": ["url": ["type": "string"]], "required": ["url"]]
+                "description": "让设备自己下载并安装 IPA（可选 install_settings 同 install_ipa），返回 job_id，用 job_status 轮询进度。",
+                "inputSchema": ["type": "object",
+                                "properties": ["url": ["type": "string"],
+                                               "install_settings": ["type": "object", "description": "同 install_ipa 的 install_settings"]],
+                                "required": ["url"]]
             ],
             [
                 "name": "job_status",
                 "description": "查询 install_from_url 这类异步任务的状态（running / installing / done / failed）。",
                 "inputSchema": ["type": "object", "properties": ["job_id": ["type": "string"]], "required": ["job_id"]]
+            ],
+            [
+                "name": "sign_ipa",
+                "description": "主屏幕签名通道：ipa_path/url/ipa_base64 三选一；install_settings 同 install_ipa 并额外支持 extension_mode(automatic|keep_all|remove_all|custom，缺省 remove_all 免弹窗)/extensions[]（custom 时保留的 .appex 文件名）/export_only（仅签名导出不安装）。返回 success/signed_ipa_path/message。",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "ipa_path": ["type": "string"],
+                        "url": ["type": "string"],
+                        "ipa_base64": ["type": "string"],
+                        "file_name": ["type": "string"],
+                        "install_settings": ["type": "object", "description": "同 install_ipa，另加 extension_mode/extensions/export_only"]
+                    ]
+                ]
+            ],
+            [
+                "name": "list_app_extensions",
+                "description": "列扩展组件：app_id 查已装容器应用 PlugIns/Extensions，或 ipa_path 零解压扫描 IPA 内扩展（name/container/extension_point）。",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "app_id": ["type": "string"],
+                        "ipa_path": ["type": "string"]
+                    ]
+                ]
             ],
             [
                 "name": "uninstall_app",
