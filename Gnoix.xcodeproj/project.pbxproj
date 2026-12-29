@@ -128,7 +128,6 @@
 			files = (
 				C9B100142F80000100A1B2C3 /* LiveProcess.appex in Embed Foundation Extensions */,
 				E9D300142FA0000100C3D4E5 /* GnoixShareExtension.appex in Embed Foundation Extensions */,
-				B5D0A000000000000000000E /* GnoixProxyTunnel.appex in Embed Foundation Extensions */,
 				F6DB951CD35C5615633F8148 /* GnoixWidget.appex in Embed Foundation Extensions */,
 			);
 			name = "Embed Foundation Extensions";
@@ -600,7 +599,6 @@
 				D9C2000A2F90000100B2C3D4 /* PBXTargetDependency */,
 				C9B1000A2F80000100A1B2C3 /* PBXTargetDependency */,
 				E9D3000A2FA0000100C3D4E5 /* PBXTargetDependency */,
-				B5D0A0000000000000000010 /* PBXTargetDependency */,
 				838363714DD494DB916FE3F2 /* PBXTargetDependency */,
 				70DDEF279B3B049303D3E392 /* PBXTargetDependency */,
 			);
